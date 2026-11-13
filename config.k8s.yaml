@@ -1,0 +1,101 @@
+version: public-kubernetes-example-v1
+
+controller:
+  name: rule-based-multicluster-orchestrator
+
+timezone: UTC
+
+prometheus:
+  # Change this to the Prometheus Service reachable from the controller pod.
+  url: http://prometheus-operated.monitoring.svc.cluster.local:9090
+  timeout_seconds: 5
+  parallel_queries: 8
+  precheck_timeout_seconds: 2
+
+execution:
+  # Safe default. Use shadow mode before enabling real actuation.
+  actuation_enabled: false
+  command_shell: ["bash", "-c"]
+  command_timeout_seconds: 60
+  direct_probe_samples: 5
+  direct_probe_timeout_seconds: 0.8
+
+kubernetes:
+  default_namespace: p0-app
+  cluster_commands:
+    edge: kubectl --kubeconfig /kube/edge.yaml
+    fog: kubectl --kubeconfig /kube/fog.yaml
+    cloud: kubectl --kubeconfig /kube/cloud.yaml
+  karmada_command: kubectl --kubeconfig /kube/karmada.yaml
+
+placement:
+  tiers: [edge, fog, cloud]
+  candidate_min_memory_available_mb: 512
+  candidate_max_cpu_percent: 70
+
+stability:
+  actions_window_minutes: 30
+  cooldown_seconds: 300
+  rollback_stabilization_seconds: 30
+  rollback_observation_seconds: 600
+  restart_observation_seconds: 300
+  remediation_cooldown_seconds: 90
+
+clusters:
+  edge:
+    enabled: true
+    role: edge
+    prometheus_cluster_label: edge
+  fog:
+    enabled: true
+    role: fog
+    prometheus_cluster_label: fog
+  cloud:
+    enabled: true
+    role: cloud
+    prometheus_cluster_label: cloud
+  management:
+    enabled: false
+    role: management
+    prometheus_cluster_label: management
+
+workloads:
+  client:
+    enabled: true
+    name: http-workload-client
+    deployment: http-workload-client
+    namespace: p0-app
+    cloudprober_probe: http_workload_client_edge_health
+    cloudprober_direct_probe: http_workload_client_edge_service_ip_health
+    container_name: http-workload-client
+    health_port: 8081
+    health_path: /health
+    max_replicas: 3
+    cpu_limit_target: 500
+    memory_limit_target: 512
+    propagation_policy: http-workload-client-policy
+  target:
+    enabled: true
+    name: http-workload-target
+    deployment: http-workload-target
+    namespace: p0-app
+    cloudprober_probe: http_workload_target_fog_health
+    cloudprober_direct_probe: http_workload_target_fog_service_ip_health
+    container_name: http-workload-target
+    health_port: 8080
+    health_path: /health
+    max_replicas: 3
+    cpu_limit_target: 780
+    memory_limit_target: 160
+    propagation_policy: http-workload-target-policy
+
+auto:
+  loop_enabled: false
+  interval_seconds: 10
+  viewer_port: 8090
+  healthz_stale_seconds: 180
+
+files:
+  actions_dir: logs/actions
+  alerts_dir: logs/alerts
+  guard_hysteresis_state_file: logs/state/guard_hysteresis.json

@@ -1,0 +1,93 @@
+version: "p0-f7-actions-v3-a04-relief"
+
+# Catálogo de acciones del controller (columna "Acción" del Excel).
+# changes_system: true  -> acción actuadora (modifica Kubernetes/Karmada);
+#                          sujeta a BLOCK_ACTUATION y LOCK_POLICY.
+# changes_system: false -> observabilidad/gobierno del propio controller.
+
+actions:
+
+  ALERT_ONLY:
+    enabled: true
+    changes_system: false
+    category: "observability"
+    description: "Register an alert/event in logs/alerts/ (daily files) without modifying the system."
+
+  BLOCK_ACTUATION:
+    enabled: true
+    changes_system: false
+    category: "guardrail"
+    description: >
+      Block actuator actions for this cycle. scope=cluster blocks actions
+      targeting the rule's cluster; scope=global blocks all actuator actions.
+
+  BLOCK_NON_RELIEF_ACTIONS:
+    enabled: true
+    changes_system: false
+    category: "guardrail"
+    description: >
+      Contextual per-cluster guardrail: while the cluster is under ACTIVE swap
+      pressure only actions that RELIEVE it may proceed. The rule declares the
+      allow-list in `allowed_actions` (A04: outbound MOVE_WORKLOAD and
+      ISOLATE_WORKLOAD); every other actuator action on that cluster is blocked,
+      and a MOVE_WORKLOAD whose DESTINATION is the pressured cluster is blocked
+      too — arriving there would add load, not remove it.
+      It never overrides a BLOCK_ACTUATION: total blocks keep priority.
+      Replaces the former BLOCK_CLUSTER, whose directional back-pressure let
+      RESTART/SET_POD_LIMITS through on a thrashing node.
+
+  RESTART_WORKLOAD:
+    enabled: true
+    changes_system: true
+    category: "recovery"
+    description: "Restart a degraded workload in its current cluster (rollout restart)."
+
+  ISOLATE_WORKLOAD:
+    enabled: true
+    changes_system: true
+    category: "security"
+    description: "Isolate an anomalous workload by scaling it to 0 replicas."
+
+  MOVE_WORKLOAD:
+    enabled: true
+    changes_system: true
+    category: "placement"
+    description: >
+      Move a workload to another cluster by patching its Karmada
+      PropagationPolicy clusterAffinity. Target cluster comes from the
+      metric referenced by the rule action (target_cluster_ref).
+
+  LOCK_POLICY_TEMPORARILY:
+    enabled: true
+    changes_system: false
+    category: "stability"
+    description: "Block MOVE_WORKLOAD for the affected workload during this cycle (oscillation guard)."
+
+  SCALE_REPLICAS:
+    enabled: true
+    changes_system: true
+    category: "capacity"
+    description: "Scale the workload deployment by `increment` replicas, capped at max_replicas."
+
+  SET_POD_LIMITS:
+    enabled: true
+    changes_system: true
+    category: "resources"
+    description: >
+      Apply CPU/memory limits (Excel: CPU/RAM/Memory_POD_LIMIT) to the
+      workloads currently placed on the pressured cluster.
+
+  BLOCK_RESTART:
+    enabled: true
+    changes_system: false
+    category: "guardrail"
+    description: >
+      Suppress RESTART_WORKLOAD for the affected workload this cycle. Emitted by
+      E01 when a probe failure is diagnosed as a connectivity/service-discovery
+      fault (pod healthy and reachable by IP): restarting the app would not help.
+
+  ROLLBACK_PLACEMENT:
+    enabled: true
+    changes_system: true
+    category: "stability"
+    description: "Move the workload back to its previous cluster (undo a recent MOVE)."

@@ -1,0 +1,1902 @@
+version: "p0-f7-rules-full-excel-v4-a01-a04-hysteresis"
+
+# ============================================================
+# Reglas del P0 controller - tabla de decisiones del Excel (pestaña P0)
+#
+# Una regla por fila del Excel. Mismo motor genérico para todas:
+#   - applies_to: clusters  -> se evalúa por cluster habilitado (metric_ref
+#                              se resuelve como <cluster>_<ref>)
+#   - applies_to: workloads -> se evalúa por workload habilitado
+#                              (<workload>_<ref>)
+#   - sin generic           -> regla global (metric explícito)
+#
+# Las reglas A (guardrails) producen bloqueos del mismo ciclo:
+#   A01 -> BLOCK_ACTUATION: contextual por cluster, o global si la decision no
+#          lleva cluster_id.
+#   A02 -> BLOCK_ACTUATION: igual que A01. Una caida de Prometheus o cloudprober
+#          es global; la de un capturador de un miembro afecta solo a ese cluster.
+#   A03 -> BLOCK_NON_RELIEF_ACTIONS contextual por cluster (desde 2026-09-14; antes
+#          era BLOCK_ACTUATION): un nodo bajo presion de recursos solo admite las dos
+#          acciones que le QUITAN carga (MOVE de salida hacia un destino sano e
+#          ISOLATE). RESTART, SET_POD_LIMITS, SCALE_REPLICAS y ROLLBACK se bloquean.
+#   A04 -> BLOCK_NON_RELIEF_ACTIONS contextual por cluster: con paginacion ACTIVA
+#          y perjudicial solo se permiten las acciones que DESCARGAN el cluster
+#          (MOVE de salida hacia un destino sano e ISOLATE). El resto se bloquea.
+#   C02 -> LOCK_POLICY_TEMPORARILY (MOVE del workload afectado).
+#
+# BLOCK_CLUSTER ya NO existe. Fue una contrapresion direccional que A03 dejo de
+# emitir y que A04 sustituye con una semantica mas estricta y explicita.
+#
+# PRIORIDAD entre guards (la aplica `actions_executor.check_blocked`):
+#   BLOCK_ACTUATION (A01/A02) tiene prioridad ABSOLUTA y no admite excepciones.
+#   BLOCK_NON_RELIEF_ACTIONS (A03/A04) solo se consulta si no hay un BLOCK_ACTUATION
+#   que ya haya cerrado el paso. Si A03 y A04 estan activas sobre el mismo cluster,
+#   sus allow-lists se combinan por INTERSECCION: coincidir no amplia permisos y, si
+#   una fuese mas restrictiva, mandaria esa. Un guard nunca amplia lo que otro recorta.
+#
+# HISTERESIS de guards (2026-09-10). A01-A04 ya NO se evaluan de forma instantanea:
+# declaran una seccion `hysteresis` y atraviesan el motor de `guard_hysteresis.py`,
+# que mantiene una maquina de estados PERSISTENTE por (regla, cluster):
+#
+#   NORMAL -> PENDING_ACTIVATION -> ACTIVE -> RECOVERING -> NORMAL
+#
+# Confirmar exige 3 muestras malas consecutivas y >=20 s; soltar exige 6 muestras
+# sanas consecutivas y >=50 s CONTRA UN UMBRAL DE SALIDA DISTINTO del de entrada.
+# Desde la PRIMERA muestra mala el guard ya bloquea (bloqueo provisional), y en
+# RECOVERING sigue bloqueando. No existe el salto ACTIVE -> NORMAL.
+#
+# No confundir con las otras esperas del controller, que son cosas distintas:
+#   - histeresis de guard      : evidencia consecutiva de entrada y de recuperacion
+#                                de A01-A04. Estado persistente, por cluster.
+#   - cooldown de remediacion  : 90 s entre acciones actuadoras sobre un workload.
+#   - cooldown de placement    : ventanas de MOVE/ROLLBACK (D02/D03).
+#   - BLOCK_ACTUATION          : guard TOTAL sobre un cluster (o global).
+#   - BLOCK_NON_RELIEF_ACTIONS : guard PARCIAL con allow-list por cluster (A04).
+#
+# Las reglas sin seccion `hysteresis` (B01-H02) se evaluan igual que siempre.
+# ============================================================
+
+rules:
+
+  # ----------------------------------------------------------
+  # Excel fila 121
+  # ----------------------------------------------------------
+  - id: "A01_infrastructure_fault"
+    family: "A. Environment control"
+    decision: "No actuar ante fallo de infraestructura"
+    enabled: true
+    generic: true
+    applies_to: "clusters"
+
+    objective: >
+      Evitar reinicios y movimientos inútiles si el problema es de
+      infraestructura/observabilidad del cluster, no del pod.
+
+    metrics_used:
+      - node_ready
+      - karmada_control_plane_ready
+      - submariner_control_plane_ready
+      - submariner_gateway_ready
+      - submariner_routeagent_ready
+      - lighthouse_agent_ready
+      - lighthouse_coredns_ready
+
+    # Mismo patrón que A02: cualquier fallo de infraestructura/orquestación/
+    # fabric -> ALERT_ONLY + BLOCK_ACTUATION(cluster). Karmada es GLOBAL
+    # (metric:, sin label cluster): si su control plane cae, dispara A01 en
+    # TODOS los clusters -> bloqueo fleet-wide por unión (igual que prometheus_up
+    # en A02). El resto son per-cluster (metric_ref:). Los componentes de
+    # Submariner/Lighthouse se evalúan tanto el agregado como cada pieza para
+    # trazar exactamente cuál ha caído.
+    conditions:
+      any:
+        # Nodo del cluster no Ready.
+        - metric_ref: "node_ready"
+          operator: "=="
+          value: 0
+
+        # Plano de control de Karmada (GLOBAL).
+        - metric: "karmada_control_plane_ready"
+          operator: "=="
+          value: 0
+
+        # Fabric Submariner/Lighthouse (per-cluster): agregado + componentes.
+        - metric_ref: "submariner_control_plane_ready"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "submariner_gateway_ready"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "submariner_routeagent_ready"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "lighthouse_agent_ready"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "lighthouse_coredns_ready"
+          operator: "=="
+          value: 0
+
+    # HISTERESIS (2026-09-10). A01 dejó de ser instantánea. No es un cooldown —no
+    # espera X segundos a ciegas—: es una máquina de estados PERSISTENTE por
+    # (regla, cluster) que exige evidencia CONSECUTIVA en las dos direcciones.
+    #
+    #   NORMAL -> PENDING_ACTIVATION  1ª muestra mala; YA bloquea, provisionalmente
+    #          -> ACTIVE              3 muestras malas seguidas y >=20 s
+    #          -> RECOVERING          se cumple la condición de salida
+    #          -> NORMAL              6 muestras sanas seguidas y >=50 s
+    #
+    # No hay salto ACTIVE -> NORMAL, y en RECOVERING el guard SIGUE bloqueando: una
+    # regla en recuperación es una regla efectiva. Una recaída reinicia la cuenta.
+    # `NO_DATA` (UNKNOWN) nunca confirma ni libera: rompe la racha y mantiene el guard.
+    #
+    # POR QUÉ la salida NO es la negación de la entrada: la entrada es `any` —basta un
+    # componente caído— y la salida es `all` —deben estar TODOS arriba—. Con la simple
+    # negación, un único componente que parpadease un scrape bastaría para soltar el
+    # bloqueo, que es justo el fallo que se midió en las campañas de S6f.
+    #
+    # Durante PENDING_ACTIVATION solo se emite BLOCK_ACTUATION: la alerta se reserva
+    # para la incidencia ya confirmada (`pending_entry_policy: APPLY_GUARD_ONLY`).
+    hysteresis:
+      enabled: true
+      scope: "cluster"
+
+      enter:
+        consecutive_samples: 3
+        minimum_duration_seconds: 20
+
+      exit:
+        consecutive_samples: 6
+        minimum_duration_seconds: 50
+        conditions:
+          all:
+            - metric_ref: "node_ready"
+              operator: "=="
+              value: 1
+
+            # GLOBAL, igual que en la entrada: mientras Karmada esté caído ningún
+            # cluster puede recuperarse. El bloqueo fleet-wide se mantiene por unión.
+            - metric: "karmada_control_plane_ready"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "submariner_control_plane_ready"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "submariner_gateway_ready"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "submariner_routeagent_ready"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "lighthouse_agent_ready"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "lighthouse_coredns_ready"
+              operator: "=="
+              value: 1
+
+      max_sample_gap_seconds: 30
+      pending_entry_policy: "APPLY_GUARD_ONLY"
+      unknown_policy: "HOLD_IF_ACTIVE"
+
+    actions:
+      - type: "ALERT_ONLY"
+        severity: "critical"
+        reason: "Cluster not observable or not Ready: actuator actions blocked"
+      - type: "BLOCK_ACTUATION"
+        scope: "cluster"
+        reason: "Infrastructure fault detected (node, Karmada control plane or Submariner/Lighthouse fabric down)"
+
+  # ----------------------------------------------------------
+  # Excel fila 123
+  # ----------------------------------------------------------
+  - id: "A02_unreliable_metrics"
+    family: "A. Environment control"
+    decision: "Suspender decisiones por falta de métricas fiables"
+    enabled: true
+    generic: true
+    applies_to: "clusters"
+
+    objective: >
+      Evitar actuar con datos incompletos, obsoletos o corruptos. Por cluster:
+      si no se puede observar de forma fiable (Prometheus/Cloudprober globales,
+      o sus capturadores de métricas caídos), no inferir degradación.
+
+    metrics_used:
+      - prometheus_up
+      - cloudprober_up
+      - node_exporter_up
+      - kube_state_metrics_up
+      - kubelet_cadvisor_up
+      - kepler_up
+      - a04_metrics_available
+
+    conditions:
+      any:
+        # Globales: si el propio Prometheus o el probe central caen, ningún
+        # dato es fiable (disparan A02 para todos los clusters).
+        - metric: "prometheus_up"
+          operator: "=="
+          value: 0
+
+        - metric: "cloudprober_up"
+          operator: "=="
+          value: 0
+
+        # Por cluster: sus capturadores de métricas (booleanos up/down).
+        - metric_ref: "node_exporter_up"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "kube_state_metrics_up"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "kubelet_cadvisor_up"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "kepler_up"
+          operator: "=="
+          value: 0
+
+        # node-exporter puede estar ARRIBA y aun asi faltar alguna serie que A04
+        # necesita (swap, CPU de sistema o PSI). En ese hueco A04 no podria decidir
+        # y el silencio se leeria como "no hay presion". Se bloquea el cluster de
+        # forma explicita. Es CONTEXTUAL: la falta de metricas en edge no ciega a
+        # fog ni a cloud.
+        - metric_ref: "a04_metrics_available"
+          operator: "=="
+          value: 0
+
+    # HISTERESIS (2026-09-10). Misma máquina que A01 (ver allí la tabla completa):
+    # 3 muestras malas y >=20 s para confirmar, 6 sanas y >=50 s para soltar, bloqueo
+    # provisional desde la primera muestra mala y guard mantenido en RECOVERING.
+    #
+    # Entrada `any` / salida `all`: para volver a fiarse de las métricas de un cluster
+    # tienen que estar arriba TODAS sus fuentes, no basta con que vuelva una. Un
+    # `kube_state_metrics_up` que parpadea no restablece la observabilidad.
+    #
+    # Sigue siendo CONTEXTUAL: la falta de métricas en edge produce estado y bloqueo de
+    # edge. Solo las fuentes GLOBALES (Prometheus, cloudprober) disparan los tres.
+    hysteresis:
+      enabled: true
+      scope: "cluster"
+
+      enter:
+        consecutive_samples: 3
+        minimum_duration_seconds: 20
+
+      exit:
+        consecutive_samples: 6
+        minimum_duration_seconds: 50
+        conditions:
+          all:
+            - metric: "prometheus_up"
+              operator: "=="
+              value: 1
+
+            - metric: "cloudprober_up"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "node_exporter_up"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "kube_state_metrics_up"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "kubelet_cadvisor_up"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "kepler_up"
+              operator: "=="
+              value: 1
+
+            - metric_ref: "a04_metrics_available"
+              operator: "=="
+              value: 1
+
+      max_sample_gap_seconds: 30
+      pending_entry_policy: "APPLY_GUARD_ONLY"
+      unknown_policy: "HOLD_IF_ACTIVE"
+
+    actions:
+      - type: "ALERT_ONLY"
+        severity: "critical"
+        reason: "Unreliable metrics: controller decisions suspended this cycle"
+      - type: "BLOCK_ACTUATION"
+        scope: "cluster"
+        reason: "Unreliable metrics for this cluster: block actuation on it (global Prometheus/Cloudprober outage fires all clusters -> fleet-wide by union)"
+
+  # ----------------------------------------------------------
+  # Excel fila 124
+  # ----------------------------------------------------------
+  - id: "A03_resource_pressure"
+    family: "A. Environment control"
+    decision: "Detectar presión de recursos"
+    enabled: true
+    generic: true
+    applies_to: "clusters"
+
+    objective: >
+      Identificar saturación de cluster/nodo y SUSPENDER toda actuación sobre él
+      hasta que la presión remita de forma sostenida. A03 ya NO limita el consumo
+      de los pods: la contrapresión sobre CPU/RAM/Memory_POD_LIMIT que describía
+      el Excel se retiró el 2026-07-21 porque actuar vía Karmada sobre un nodo
+      saturado lo carga más, y sus señales de workload dejan de ser fiables.
+
+    metrics_used:
+      - cpu_percent
+      - memory_available_mb
+      - memory_used_percent
+      - disk_usage_percent
+      - network_rx_bps
+      - network_tx_bps
+      - power_watts
+
+    conditions:
+      any:
+        - metric_ref: "cpu_percent"
+          operator: ">"
+          value: 80
+########################################################################################################################
+        - metric_ref: "memory_available_mb"
+          operator: "<"
+          value: 200
+########################################################################################################################
+        - metric_ref: "memory_used_percent"
+          operator: ">"
+          value: 85
+
+        - metric_ref: "disk_usage_percent"
+          operator: ">"
+          value: 85
+
+        # 100 Mbps de umbral de red (ajustable al testbed)
+        - metric_ref: "network_rx_bps"
+          operator: ">"
+          value: 100000000
+
+        - metric_ref: "network_tx_bps"
+          operator: ">"
+          value: 100000000
+
+        # Potencia del cluster (Kepler) por encima del umbral de presión.
+        - metric_ref: "power_watts"
+          operator: ">"
+          value: 400
+
+    # HISTERESIS (2026-09-10) — aquí es además de VALOR, no solo temporal. Misma
+    # máquina que A01: 3 muestras malas y >=20 s para confirmar, 6 sanas y >=50 s para
+    # soltar, bloqueo provisional desde la primera mala, guard mantenido en RECOVERING.
+    #
+    # Los umbrales de SALIDA son MÁS EXIGENTES que los de entrada, y esa diferencia crea
+    # una BANDA INTERMEDIA deliberada:
+    #
+    #   CPU > 80 %          -> entrada
+    #   CPU entre 70 y 80 % -> banda intermedia: si A03 estaba activa SIGUE activa y NO
+    #                          acumula muestras sanas; si estaba en NORMAL no la activa
+    #   CPU <= 70 %         -> cuenta como muestra de recuperación
+    #
+    # Sin la banda, un nodo oscilando alrededor del 80 % soltaría y recuperaría el guard
+    # cada pocos ciclos. Con ella, para soltar hay que bajar de verdad y mantenerse.
+    #
+    # Entrada `any` (basta una presión) / salida `all` (TODAS en zona segura).
+    hysteresis:
+      enabled: true
+      scope: "cluster"
+
+      enter:
+        consecutive_samples: 3
+        minimum_duration_seconds: 20
+
+      exit:
+        consecutive_samples: 6
+        minimum_duration_seconds: 50
+        conditions:
+          all:
+            - metric_ref: "cpu_percent"
+              operator: "<="
+              value: 70
+
+            - metric_ref: "memory_available_mb"
+              operator: ">="
+              value: 300
+
+            - metric_ref: "memory_used_percent"
+              operator: "<="
+              value: 80
+
+            - metric_ref: "disk_usage_percent"
+              operator: "<="
+              value: 80
+
+            - metric_ref: "network_rx_bps"
+              operator: "<="
+              value: 80000000
+
+            - metric_ref: "network_tx_bps"
+              operator: "<="
+              value: 80000000
+
+            - metric_ref: "power_watts"
+              operator: "<="
+              value: 350
+
+      max_sample_gap_seconds: 30
+      pending_entry_policy: "APPLY_GUARD_ONLY"
+      unknown_policy: "HOLD_IF_ACTIVE"
+
+    actions:
+      - type: "ALERT_ONLY"
+        severity: "warning"
+        reason: "Resource pressure detected on cluster: suspending actuation"
+      # BLOCK_NON_RELIEF_ACTIONS contextual, con la MISMA allow-list que A04
+      # (cambiado el 2026-09-14). Antes A03 emitía BLOCK_ACTUATION, que es absoluto.
+      #
+      # Historia. El bloqueo total se puso el 2026-07-21 porque ejecutar CUALQUIER acción
+      # vía Karmada sobre un nodo saturado carga su control-plane y lo empeora, y sus
+      # señales de workload dejan de ser fiables; antes de eso A03 solo frenaba el
+      # placement/scale-up entrante y la escalera (restart->C01->...->B04) trepaba igual
+      # sobre un nodo degradado hasta aislar un pod sano.
+      #
+      # Lo que ese razonamiento no distinguía es que no todas las acciones cargan igual al
+      # nodo: un MOVE de SALIDA hacia un destino sano y un ISOLATE le QUITAN trabajo. Son
+      # exactamente las dos que A04 deja pasar bajo paginación activa, y el argumento es el
+      # mismo bajo presión de recursos. Las que sí añaden carga —RESTART_WORKLOAD,
+      # SET_POD_LIMITS, SCALE_REPLICAS y ROLLBACK_PLACEMENT— siguen bloqueadas.
+      #
+      # El ejecutor ya soportaba varios emisores: la allow-list es POR CLUSTER y se combina
+      # por INTERSECCIÓN, así que A03 y A04 activas a la vez sobre el mismo cluster no se
+      # amplían permisos entre sí. Un movimiento ENTRANTE hacia el cluster presionado sigue
+      # bloqueado aunque esté en la allow-list.
+      - type: "BLOCK_NON_RELIEF_ACTIONS"
+        scope: "cluster"
+        allowed_actions:
+          - "MOVE_WORKLOAD"
+          - "ISOLATE_WORKLOAD"
+        reason: "Cluster under resource pressure: only an outbound MOVE_WORKLOAD or ISOLATE_WORKLOAD may proceed; every other actuation would add load to a saturated node whose workload signals are unreliable"
+
+  # ----------------------------------------------------------
+  # A04: presion ACTIVA de swap (thrashing)
+  # ----------------------------------------------------------
+  - id: "A04_active_swap_pressure"
+    family: "A. Environment control"
+    decision: "Detectar presión activa de swap"
+    enabled: true
+    generic: true
+    applies_to: "clusters"
+
+    objective: >
+      Detectar paginación activa perjudicial. La regla exige simultáneamente
+      actividad elevada de swap y evidencia de impacto sobre el nodo mediante
+      CPU de sistema o PSI de memoria.
+
+    metrics_used:
+      - a04_metrics_available
+      - swap_total_mb
+      - swap_used_mb
+      - swap_used_percent
+      - swap_in_pages_s
+      - swap_out_pages_s
+      - cpu_system_percent
+      - memory_psi_some_percent
+      - memory_psi_full_percent
+
+    # Las dos condiciones de actividad e impacto van SEPARADAS y en conjuncion a
+    # proposito: swap ocupado sin paginacion NO es thrashing (un nodo puede llevar
+    # 700 MB paginados y estar en reposo), y CPU de kernel alta sin paginacion es
+    # otra cosa. Por eso NO hay ninguna condicion sobre `swap_used_mb` ni
+    # `swap_used_percent`.
+    #
+    # Precision sobre su trazabilidad: `metrics_used` es DOCUMENTACION, no un mecanismo de
+    # registro. La `evidence` que se persiste con la decision sale de las HOJAS de
+    # `conditions`, asi que estas dos metricas NO apareceran ahi. Si quedan registradas, y
+    # eso basta para auditar el contexto de un disparo, en el snapshot completo del ciclo y
+    # en la tabla general de metricas, donde se capturan como cualquier otra metrica de
+    # cluster.
+    conditions:
+      all:
+        - metric_ref: "a04_metrics_available"
+          operator: "=="
+          value: 1
+
+        # Swap deshabilitado (SwapTotal=0) es un estado VALIDO: no hay nada que paginar.
+        - metric_ref: "swap_total_mb"
+          operator: ">"
+          value: 0
+
+        # (1) actividad de paginacion
+        - any:
+            - metric_ref: "swap_in_pages_s"
+              operator: ">"
+              value: 200
+
+            - metric_ref: "swap_out_pages_s"
+              operator: ">"
+              value: 200
+
+        # (2) evidencia de que esa paginacion hace dano
+        - any:
+            - metric_ref: "cpu_system_percent"
+              operator: ">"
+              value: 25
+
+            - metric_ref: "memory_psi_some_percent"
+              operator: ">"
+              value: 20
+
+            - metric_ref: "memory_psi_full_percent"
+              operator: ">"
+              value: 10
+
+    # HISTERESIS (2026-09-10) — temporal y de valor. Misma máquina que A01: 3 muestras
+    # malas y >=20 s para confirmar, 6 sanas y >=50 s para soltar, bloqueo provisional
+    # desde la primera muestra mala. Durante PENDING_ACTIVATION se emite ÚNICAMENTE
+    # BLOCK_NON_RELIEF_ACTIONS con su allow-list intacta: ni siquiera un bloqueo
+    # provisional puede impedir que un workload SALGA de un nodo que empieza a paginar.
+    #
+    # La recuperación NO es la negación de la entrada. El fenómeno perjudicial es la
+    # CONJUNCIÓN `paginación elevada AND impacto`, así que basta con que uno de los dos
+    # componentes desaparezca CLARAMENTE para considerarlo resuelto:
+    #
+    #   (a) swap deshabilitado          swap_total_mb == 0     -> nada que paginar
+    #   (b) paginación normalizada      swap_in <= 100 y swap_out <= 100
+    #   (c) impacto normalizado         cpu_system <= 20 y PSI some <= 10 y full <= 5
+    #
+    # Los umbrales de SALIDA son deliberadamente más conservadores que los de ENTRADA y
+    # es esa diferencia la que crea la banda intermedia de histéresis. NO son
+    # necesariamente la mitad exacta de los umbrales de activación:
+    #
+    #   paginación  entrada  swap_in_pages_s > 200  o  swap_out_pages_s > 200
+    #               salida   swap_in_pages_s <= 100  y  swap_out_pages_s <= 100
+    #   impacto     entrada  cpu_system_percent > 25
+    #               salida   cpu_system_percent <= 20
+    #
+    # Un nodo paginando a 150 pág/s con impacto al 22 % no vuelve a disparar A04, pero
+    # tampoco cuenta como recuperación: se queda en la banda y el guard se mantiene.
+    #
+    # `a04_metrics_available == 1` encabeza la salida: sin las ocho métricas no se puede
+    # DEMOSTRAR la recuperación, y una recuperación no demostrada no libera nada.
+    #
+    # `swap_used_mb` y `swap_used_percent` NO aparecen aquí, igual que no aparecen en la
+    # entrada: un swap residual alto sin paginación activa debe permitir que A04 se
+    # recupere. Siguen siendo únicamente contexto.
+    hysteresis:
+      enabled: true
+      scope: "cluster"
+
+      enter:
+        consecutive_samples: 3
+        minimum_duration_seconds: 20
+
+      exit:
+        consecutive_samples: 6
+        minimum_duration_seconds: 50
+        conditions:
+          all:
+            - metric_ref: "a04_metrics_available"
+              operator: "=="
+              value: 1
+
+            - any:
+                # (a) swap deshabilitado
+                - metric_ref: "swap_total_mb"
+                  operator: "=="
+                  value: 0
+
+                # (b) paginación normalizada
+                - all:
+                    - metric_ref: "swap_in_pages_s"
+                      operator: "<="
+                      value: 100
+
+                    - metric_ref: "swap_out_pages_s"
+                      operator: "<="
+                      value: 100
+
+                # (c) impacto normalizado
+                - all:
+                    - metric_ref: "cpu_system_percent"
+                      operator: "<="
+                      value: 20
+
+                    - metric_ref: "memory_psi_some_percent"
+                      operator: "<="
+                      value: 10
+
+                    - metric_ref: "memory_psi_full_percent"
+                      operator: "<="
+                      value: 5
+
+      max_sample_gap_seconds: 30
+      pending_entry_policy: "APPLY_GUARD_ONLY"
+      unknown_policy: "HOLD_IF_ACTIVE"
+
+    actions:
+      - type: "ALERT_ONLY"
+        severity: "critical"
+        reason: >
+          Active swap pressure detected: paging activity accompanied by
+          elevated kernel CPU or memory stalls.
+
+      - type: "BLOCK_NON_RELIEF_ACTIONS"
+        scope: "cluster"
+        allowed_actions:
+          - "MOVE_WORKLOAD"
+          - "ISOLATE_WORKLOAD"
+        reason: >
+          Active swap pressure: only an outbound MOVE_WORKLOAD or
+          ISOLATE_WORKLOAD may proceed to reduce load.
+
+  # ----------------------------------------------------------
+  # Excel fila 125 (decisión original)
+  # ----------------------------------------------------------
+  - id: "B01_detect_unhealthy_workload"
+    family: "B. Health recovery"
+    decision: "Detectar workload no saludable"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Identificar que cualquier workload monitorizado no responde
+      correctamente y reiniciarlo en su cluster actual.
+
+    metrics_used:
+      - success_rate
+      - error_rate
+      - timeout_rate
+      - request_loss_rate
+      - pod_status
+      - waiting_reason
+      - restart_recent
+      - recent_move
+      - rollback_recent
+
+    conditions:
+      all:
+
+        - any:
+            - metric_ref: "success_rate"
+              operator: "<"
+              value: 99
+
+            - metric_ref: "error_rate"
+              operator: ">"
+              value: 1
+
+            - metric_ref: "timeout_rate"
+              operator: ">"
+              value: 1
+
+            - metric_ref: "request_loss_rate"
+              operator: ">"
+              value: 1
+
+            - metric_ref: "pod_status"
+              operator: "!="
+              value: "Running"
+
+            - metric_ref: "waiting_reason"
+              operator: "in"
+              value:
+                - "CrashLoopBackOff"
+                - "ImagePullBackOff"
+                - "ErrImagePull"
+                - "CreateContainerConfigError"
+                - "CreateContainerError"
+
+        # Guard anti-bucle (igual que B02/B03): no reiniciar si ya se reinició
+        # hace poco. Deja que B04 escale (isolate) si tras la ventana sigue roto,
+        # y evita interrumpir un reinicio aún en curso.
+        - metric_ref: "restart_recent"
+          operator: "=="
+          value: 0
+
+        # Anti-colisión con la recuperación de placement: el RESTART se inhibe
+        # mientras hay un MOVE en observación (recent_move==1, lo gestiona D03) o un
+        # ROLLBACK ya estabilizado (rollback_recent==1, lo gestiona B04). Hace al
+        # RESTART excluyente con D03 y B04 (con C01/C02/D01 ya lo es por restart_recent).
+        - metric_ref: "recent_move"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "rollback_recent"
+          operator: "=="
+          value: 0
+
+    actions:
+      - type: "RESTART_WORKLOAD"
+        reason: "Restart workload because health rule matched"
+
+  # ----------------------------------------------------------
+  # Excel fila 123b (B. Health recovery) - recursos CPU/RAM por pod
+  # ----------------------------------------------------------
+  - id: "B02_unhealthy_resources"
+    family: "B. Health recovery"
+    decision: "Detectar workload no saludable (recursos CPU/RAM por pod)"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      El pod consume cerca de sus límites de CPU o memoria (posible fuga o
+      runaway): se reinicia para ver si se recupera. pod_cpu_usage_ratio y
+      pod_memory_usage_ratio ya son uso÷límite (dividen por
+      kube_pod_container_resource_limits), así que el umbral es 0.85 = 85% del
+      límite. Solo si no se ha reiniciado hace poco (guard anti-bucle).
+
+    metrics_used:
+      - pod_cpu_usage_ratio
+      - pod_memory_usage_ratio
+      - restart_recent
+      - recent_move
+      - rollback_recent
+
+    conditions:
+      all:
+        - any:
+            - metric_ref: "pod_cpu_usage_ratio"
+              operator: ">"
+              value: 0.85
+
+            - metric_ref: "pod_memory_usage_ratio"
+              operator: ">"
+              value: 0.85
+
+        # Guard anti-bucle: no reiniciar si ya se reinició hace poco
+        - metric_ref: "restart_recent"
+          operator: "=="
+          value: 0
+
+        # Anti-colisión con placement: excluyente con D03 (recent_move) y B04 (rollback_recent).
+        - metric_ref: "recent_move"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "rollback_recent"
+          operator: "=="
+          value: 0
+
+    actions:
+      - type: "RESTART_WORKLOAD"
+        reason: "Pod CPU/RAM usage above 85% of its limits: restart to try to recover"
+
+  # ----------------------------------------------------------
+  # Excel fila 123c (B. Health recovery) - energía por pod
+  # ----------------------------------------------------------
+  - id: "B03_unhealthy_energy"
+    family: "B. Health recovery"
+    decision: "Detectar workload no saludable (energía por pod)"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      La potencia estimada del pod (Kepler) supera el umbral, posible runaway
+      energético: se reinicia para ver si se normaliza. Señal absoluta (a
+      calibrar contra el baseline del pod). Solo si no se reinició hace poco.
+
+    metrics_used:
+      - power_watts
+      - restart_recent
+      - recent_move
+      - rollback_recent
+
+    conditions:
+      all:
+        - metric_ref: "power_watts"
+          operator: ">"
+          value: 10
+
+        # Guard anti-bucle: no reiniciar si ya se reinició hace poco
+        - metric_ref: "restart_recent"
+          operator: "=="
+          value: 0
+
+        # Anti-colisión con placement: excluyente con D03 (recent_move) y B04 (rollback_recent).
+        - metric_ref: "recent_move"
+          operator: "=="
+          value: 0
+
+        - metric_ref: "rollback_recent"
+          operator: "=="
+          value: 0
+
+    actions:
+      - type: "RESTART_WORKLOAD"
+        reason: "Pod power above threshold (possible energy runaway): restart to try to recover"
+
+  # ----------------------------------------------------------
+  # Excel fila 125b (B. Health recovery) - contención de fallos
+  # ----------------------------------------------------------
+  - id: "B04_isolate_unrecoverable"
+    family: "B. Health recovery"
+    decision: "Aislar workload irrecuperable"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Aislar el workload como ÚLTIMO recurso, agotado ya el camino de placement: se
+      movió (D01) y se revirtió (D03) y, tras estabilizar el rollback, SIGUE degradado
+      en algún eje. Se aísla (scale a 0) para contener el fallo. El enlace D03->B04 lo
+      da rollback_recent (último evento de placement = ROLLBACK ya estabilizado), que
+      además implica que toda la escalera previa (restart -> C01/C02 -> D01 -> D03) ya
+      corrió, por lo que los guards de restart/capacidad son redundantes aquí.
+
+    metrics_used:
+      - rollback_recent
+      - success_rate
+      - error_rate
+      - timeout_rate
+      - request_loss_rate
+      - pod_status
+      - waiting_reason
+      - restart_rate_5m
+      - pod_cpu_usage_ratio
+      - pod_memory_usage_ratio
+      - power_watts
+
+    conditions:
+      all:
+        # Enlace D03 -> B04: el último evento de placement fue un ROLLBACK ya
+        # estabilizado (camino move->rollback agotado). Implica que toda la escalera
+        # previa corrió, así que no hace falta repetir restart/capacidad aquí.
+        - metric_ref: "rollback_recent"
+          operator: "=="
+          value: 1
+
+        # ... y AÚN sigue degradado en algún eje (el rollback no lo arregló)
+        - any:
+            # NOTA (2026-08-24): la pata `latency_ms > 100` se ELIMINA de D03 y B04.
+            # Las dos juzgan el RESULTADO de una accion previa (`recent_move` / `rollback_recent`),
+            # y la latencia esta dominada por el coste de esa misma accion: medido, un MOVE deja el
+            # servicio a 106-150 ms durante ~3 min con linea base de 56 ms (p50) y 75,7 (max), y en
+            # los primeros 40 s el asentamiento (206-289 ms) es INDISTINGUIBLE de la averia real
+            # (265-297 ms) -> ningun umbral separa las dos poblaciones. Censo del historico: de 84
+            # ROLLBACK y 42 ISOLATE, la latencia era la UNICA pata en 5 y 4; entre ellas los 3 runs
+            # espureos de s7_d (2026-08-22) y el apagon de s5_e (2026-08-09, ISOLATE con 101,8 ms
+            # sobre un servicio al 98 %). La latencia SIGUE en B01/C01/C02/D01/G01/H01, que juzgan
+            # estado y no el resultado de una accion.
+            - metric_ref: "success_rate"
+              operator: "<"
+              value: 99
+            - metric_ref: "error_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "timeout_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "request_loss_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "pod_status"
+              operator: "!="
+              value: "Running"
+            - metric_ref: "waiting_reason"
+              operator: "in"
+              value:
+                - "CrashLoopBackOff"
+                - "ImagePullBackOff"
+                - "ErrImagePull"
+                - "CreateContainerConfigError"
+                - "CreateContainerError"
+            # NOTA (2026-08-25): la ventana pasa de 15m a 5m (`restart_rate_15m` -> `restart_rate_5m`).
+            # La hoja SE MANTIENE; lo que cambia es que ahora habla del PRESENTE. Los 5 min =
+            # `restart_observation_seconds`, el tiempo que el propio controller se da para juzgar si un
+            # reinicio funciono, asi que la metrica queda en la misma escala en la que decide el motor.
+            # QUE CUENTA: reinicios IN SITU del contenedor (la kubelet matando por liveness), NO los
+            # RESTART_WORKLOAD del controller -- un rollout crea pod nuevo y su contador nace en 0.
+            # Sumados sobre TODAS las replicas (tras C02x2 son 3 pods -> el triple de cuenta con la
+            # misma averia) y extrapolados por `increase()`, que devuelve decimales: un "> 6" real es
+            # "> ~5,75".
+            # POR QUE 15m ERA DEMASIADO: en `s7d-20260824-234748` el valor fue 6.263095238095238
+            # IDENTICO en el ROLLBACK (t+942) y en el ISOLATE (t+1040), 98 s aparte -- congelado, porque
+            # procedia de 6 reinicios de t+540..870 en CUATRO pods que ya estaban muertos. La averia se
+            # habia retirado en t+854 y los pods vivos marcaban restartCount = 0: se apago un servicio
+            # sano por un recuerdo de 15 minutos. Con ventana de 5m ese instante da 4,19 y 4,27, por
+            # debajo del umbral, y la escalera se habria parado en el MOVE como declara el escenario.
+            # CENSO del historico (84.298 eventos): esta hoja fue la UNICA de salud en 3 de 100 D03 y
+            # 3 de 52 B04 -- 3 incidentes, y los tres produjeron un ROLLBACK y su ISOLATE.
+            - metric_ref: "restart_rate_5m"
+              operator: ">"
+              value: 6
+            - metric_ref: "pod_cpu_usage_ratio"
+              operator: ">"
+              value: 0.85
+            - metric_ref: "pod_memory_usage_ratio"
+              operator: ">"
+              value: 0.85
+            - metric_ref: "power_watts"
+              operator: ">"
+              value: 10
+
+    actions:
+      - type: "ISOLATE_WORKLOAD"
+        reason: "Restart did not recover the workload (still degraded on QoS/resources/energy): isolate to contain"
+
+  # ----------------------------------------------------------
+  # Excel fila 128a (C. Capacity adaptation) - escalado VERTICAL
+  # ----------------------------------------------------------
+  - id: "C01_set_pod_limits"
+    family: "C. Capacity adaptation"
+    decision: "Ajustar límites del pod (escalado vertical)"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Escalado VERTICAL: tras agotar el restart (>= 2) y seguir degradado en ALGÚN
+      eje (QoS / energía / recursos), si queda margen vertical (algún límite por
+      debajo de su target) y hay sitio en el nodo, se suben los límites hasta el
+      target de config. Primer escalón de capacidad, antes de replicar (C02).
+      Disparador "any-axis" (decisión de diseño del Excel): la acción SIEMPRE sube
+      algo cuando esta regla dispara -> si hay un eje saturado (>0.85) sube solo ese;
+      si ninguno lo está (avería de QoS/latencia/energía) sube todos los que tengan
+      margen. CORREGIDO el 2026-07-28: antes, sin eje saturado, la acción devolvía un
+      no-op ("No saturated axis below its target to raise") y el límite no llegaba a
+      su target, así que C02 no veía "vertical agotado" y D01 no veía ni límite en
+      tope ni réplicas al máximo: la escalera se TRUNCABA en el reinicio para toda
+      avería que no fuese de CPU/memoria (290 no-ops medidos en logs/actions).
+
+    metrics_used:
+      - restart_recent
+      - restarts_last_window
+      - latency_ms
+      - success_rate
+      - error_rate
+      - timeout_rate
+      - request_loss_rate
+      - power_watts
+      - pod_cpu_usage_ratio
+      - pod_memory_usage_ratio
+      - pod_cpu_limit_mcores
+      - pod_memory_limit_mib
+      - cpu_limit_target
+      - memory_limit_target
+      - current_cluster_cpu_percent
+      - current_cluster_memory_available_mb
+      - current_cluster_power_watts
+      - recent_move
+
+    conditions:
+      all:
+        # El restart ya se intentó (>= 2) y no bastó
+        - metric_ref: "restart_recent"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "restarts_last_window"
+          operator: ">="
+          value: 2
+
+        # Disparador: sigue degradado en ALGÚN eje (QoS / energía / recursos)
+        - any:
+            - metric_ref: "latency_ms"
+              operator: ">"
+              value: 100
+            - metric_ref: "success_rate"
+              operator: "<"
+              value: 99
+            - metric_ref: "error_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "timeout_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "request_loss_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "power_watts"
+              operator: ">"
+              value: 10
+            - metric_ref: "pod_cpu_usage_ratio"
+              operator: ">"
+              value: 0.85
+            - metric_ref: "pod_memory_usage_ratio"
+              operator: ">"
+              value: 0.85
+
+        # Margen vertical CONSCIENTE DEL EJE: ¿queda algo por subir SEGÚN EL DIAGNÓSTICO?
+        #
+        # ARREGLADO el 2026-07-31. Antes preguntaba solo "¿algún límite por debajo de su target?",
+        # y ésa NO es la misma pregunta que se hace la ACCIÓN. La acción es quirúrgica: si hay un
+        # eje saturado sube SOLO ese ("no dar más memoria a un workload con problema de CPU"). Así
+        # que en una avería de MEMORIA subía memoria 80->160 y dejaba la CPU en 320 < 780 — con lo
+        # que esta condición SEGUÍA siendo verdadera y C01 volvía a disparar para subir la CPU.
+        #
+        # Consecuencia medida (s6_d, s6_e y s6_f del 30 y 31 de julio): la escalera de RAM tenía un
+        # peldaño de MÁS que la de QoS (`R R C01 C01 C02 C02 R MOVE...`) y el C02 caía **1 segundo**
+        # después del segundo C01 en vez de a los 100 s — o sea, sin tiempo de comprobar si el
+        # remedio vertical había servido. Además rompía la premisa de orden de la escalera: el
+        # límite de CPU se subía y las réplicas se escalaban en el MISMO instante, cuando D01 exige
+        # "vertical y horizontal agotados" en ese orden.
+        #
+        # Ahora la condición hace LA MISMA PREGUNTA que la acción, con sus mismas tres ramas:
+        #   (1) el eje de CPU está saturado y todavía tiene margen  -> hay que subirlo
+        #   (2) ídem con el eje de memoria
+        #   (3) NINGÚN eje saturado (avería de QoS, latencia o energía: no hay eje al que
+        #       atribuirla) -> vale cualquiera con margen, y la acción los sube TODOS de una vez.
+        # Con los DOS ejes saturados casan (1) y/o (2) mientras quede margen, y la acción mete los
+        # dos límites en la MISMA llamada a `kubectl set resources`: un solo escalón.
+        #
+        # Efecto en QoS: NINGUNO — sin eje saturado se entra por (3), que es lo que ya ocurría.
+        # Efecto en RAM/CPU: el eje diagnosticado se sube una vez y C01 deja de repetir.
+        - any:
+            # (1) eje de CPU saturado y con margen
+            - all:
+                - metric_ref: "pod_cpu_usage_ratio"
+                  operator: ">"
+                  value: 0.85
+                - metric_ref: "pod_cpu_limit_mcores"
+                  operator: "<"
+                  value_metric_ref: "cpu_limit_target"
+            # (2) eje de memoria saturado y con margen
+            - all:
+                - metric_ref: "pod_memory_usage_ratio"
+                  operator: ">"
+                  value: 0.85
+                - metric_ref: "pod_memory_limit_mib"
+                  operator: "<"
+                  value_metric_ref: "memory_limit_target"
+            # (3) ningún eje saturado -> cualquiera con margen (la acción sube los dos)
+            - all:
+                - metric_ref: "pod_cpu_usage_ratio"
+                  operator: "<="
+                  value: 0.85
+                - metric_ref: "pod_memory_usage_ratio"
+                  operator: "<="
+                  value: 0.85
+                - any:
+                    - metric_ref: "pod_cpu_limit_mcores"
+                      operator: "<"
+                      value_metric_ref: "cpu_limit_target"
+                    - metric_ref: "pod_memory_limit_mib"
+                      operator: "<"
+                      value_metric_ref: "memory_limit_target"
+
+        # Hay sitio en el nodo para dar más
+        - metric_ref: "current_cluster_cpu_percent"
+          operator: "<"
+          value: 70
+
+        - metric_ref: "current_cluster_memory_available_mb"
+          operator: ">"
+          value: 512
+
+        - metric_ref: "current_cluster_power_watts"
+          operator: "<"
+          value: 400
+
+        # GUARDA (2026-08-24): no reabrir el peldano de CAPACIDAD despues de un MOVE.
+        # La escalera es MONOTONA (restart -> vertical -> horizontal -> move -> rollback ->
+        # isolate) y sin esta guarda RETROCEDE: C01/C02 solo miran el cluster ACTUAL, asi que
+        # vetados en edge por `current_cluster_memory_available_mb > 512` se REABREN en cuanto
+        # el MOVE deja el pod en fog (1,6 GB libres). Medido en s13_e (2026-08-24):
+        # `R>R>MOVE>C01>C02>ROLLBACK` en vez de `R>R>MOVE>ROLLBACK`. Y el dano no acaba ahi:
+        # C01 subio el limite del client a 512Mi y C02 a 2 replicas, el ROLLBACK las devolvio a
+        # EDGE (1,6 GB) y el nodo paso de 203 a 403 MB de swap -> el preflight de s13_f la
+        # rechazo por THRASHING. Censo del historico: de 316 C01 y 420 C02 ejecutados, solo 7
+        # tenian un MOVE del mismo workload en los 600 s previos, y las 7 son de s13 -> huella
+        # nula sobre s5/s6/s7, donde el MOVE es el peldano 7 y llega DESPUES de C01/C02.
+        # Mismo patron que la guarda `rollback_recent == 0` de D01.
+        - metric_ref: "recent_move"
+          operator: "=="
+          value: 0
+
+    actions:
+      - type: "SET_POD_LIMITS"
+        reason: "Pod throttled at its limit after restart and node has room: raise limits (vertical)"
+
+  # ----------------------------------------------------------
+  # Excel fila 128b (C. Capacity adaptation) - escalado HORIZONTAL
+  # ----------------------------------------------------------
+  - id: "C02_scale_replicas"
+    family: "C. Capacity adaptation"
+    decision: "Detectar necesidad de escalar réplicas"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Escalado HORIZONTAL: tras agotar el vertical (algún límite ya en su target) y
+      seguir degradado en QoS, recursos o energía, si quedan réplicas
+      (replica_count < max) y hay sitio en el nodo, se añade una réplica para
+      repartir carga. La latencia aislada queda en G01 como degradación de causa
+      desconocida y no justifica por sí sola escalar capacidad. Segundo escalón de
+      capacidad, tras C01.
+
+    metrics_used:
+      - restart_recent
+      - restarts_last_window
+      - success_rate
+      - error_rate
+      - timeout_rate
+      - request_loss_rate
+      - pod_cpu_usage_ratio
+      - pod_memory_usage_ratio
+      - power_watts
+      - pod_cpu_limit_mcores
+      - pod_memory_limit_mib
+      - cpu_limit_target
+      - memory_limit_target
+      - replica_count
+      - max_replicas
+      - current_cluster_cpu_percent
+      - current_cluster_memory_available_mb
+      - current_cluster_power_watts
+      - recent_move
+
+    conditions:
+      all:
+        # El restart ya se intentó (>= 2)
+        - metric_ref: "restart_recent"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "restarts_last_window"
+          operator: ">="
+          value: 2
+
+        # Disparador: sigue degradado en QoS, recursos o energía.
+        #
+        # CAMBIADO EL 2026-09-22: la latencia deja de ser un disparador autónomo de C02.
+        # En la campaña descartada de S7b del 18-19 de septiembre, los 59 C02 ejecutados
+        # coincidieron con QoS=100 %, errores=0, timeouts=0 y recursos normales; la única
+        # hoja degradada fue latency_ms > 100 (104,22-149,87 ms), mientras G01 clasificaba
+        # simultáneamente el estado como degradación desconocida. Una latencia aislada se
+        # conserva en G01/ALERT_ONLY; C02 exige evidencia de servicio, recursos o energía.
+        - any:
+            - metric_ref: "success_rate"
+              operator: "<"
+              value: 99
+            - metric_ref: "error_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "timeout_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "request_loss_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "pod_cpu_usage_ratio"
+              operator: ">"
+              value: 0.85
+            - metric_ref: "pod_memory_usage_ratio"
+              operator: ">"
+              value: 0.85
+            - metric_ref: "power_watts"
+              operator: ">"
+              value: 10
+
+        # Vertical agotado: algún límite YA en su target
+        - any:
+            - metric_ref: "pod_cpu_limit_mcores"
+              operator: "=="
+              value_metric_ref: "cpu_limit_target"
+            - metric_ref: "pod_memory_limit_mib"
+              operator: "=="
+              value_metric_ref: "memory_limit_target"
+
+        # Queda capacidad horizontal
+        - metric_ref: "replica_count"
+          operator: "<"
+          value_metric_ref: "max_replicas"
+
+        # Hay sitio en el nodo
+        - metric_ref: "current_cluster_cpu_percent"
+          operator: "<"
+          value: 70
+
+        - metric_ref: "current_cluster_memory_available_mb"
+          operator: ">"
+          value: 512
+
+        - metric_ref: "current_cluster_power_watts"
+          operator: "<"
+          value: 400
+
+        # GUARDA (2026-08-24): no reabrir el peldano de CAPACIDAD despues de un MOVE.
+        # La escalera es MONOTONA (restart -> vertical -> horizontal -> move -> rollback ->
+        # isolate) y sin esta guarda RETROCEDE: C01/C02 solo miran el cluster ACTUAL, asi que
+        # vetados en edge por `current_cluster_memory_available_mb > 512` se REABREN en cuanto
+        # el MOVE deja el pod en fog (1,6 GB libres). Medido en s13_e (2026-08-24):
+        # `R>R>MOVE>C01>C02>ROLLBACK` en vez de `R>R>MOVE>ROLLBACK`. Y el dano no acaba ahi:
+        # C01 subio el limite del client a 512Mi y C02 a 2 replicas, el ROLLBACK las devolvio a
+        # EDGE (1,6 GB) y el nodo paso de 203 a 403 MB de swap -> el preflight de s13_f la
+        # rechazo por THRASHING. Censo del historico: de 316 C01 y 420 C02 ejecutados, solo 7
+        # tenian un MOVE del mismo workload en los 600 s previos, y las 7 son de s13 -> huella
+        # nula sobre s5/s6/s7, donde el MOVE es el peldano 7 y llega DESPUES de C01/C02.
+        # Mismo patron que la guarda `rollback_recent == 0` de D01.
+        - metric_ref: "recent_move"
+          operator: "=="
+          value: 0
+
+    actions:
+      - type: "SCALE_REPLICAS"
+        increment: 1
+        reason: "Persistent QoS, resource or energy degradation after vertical scaling: scale out (horizontal)"
+
+  # ----------------------------------------------------------
+  # Excel fila 126
+  # ----------------------------------------------------------
+  - id: "D01_qos_move_next_tier"
+    family: "D. QoS-aware placement"
+    decision: "Mover workload al siguiente tier (edge->fog->cloud)"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Mover al next_tier cuando la remediación local NO PUEDE AYUDAR: tras agotar el
+      restart (>= 2) y seguir degradado en ALGÚN eje, si el candidato (next_tier) tiene
+      capacidad (CPU/RAM/disco/energía) y no hay cooldown. "No puede ayudar" tiene dos
+      causas: capacidad local AGOTADA (algún límite en target Y réplicas al máximo), o
+      capacidad local NO DISPONIBLE (el nodo no tiene sitio, así que C01/C02 están
+      vetados por su propia puerta de memoria y nunca llegarán a agotarla).
+
+    metrics_used:
+      - restart_recent
+      - restarts_last_window
+      - current_cluster
+      - candidate_cluster
+      - latency_ms
+      - success_rate
+      - error_rate
+      - timeout_rate
+      - request_loss_rate
+      - pod_cpu_usage_ratio
+      - pod_memory_usage_ratio
+      - power_watts
+      - candidate_node_ready
+      - candidate_cpu_percent
+      - candidate_memory_available_mb
+      - candidate_disk_usage_percent
+      - candidate_power_watts
+      - placement_metrics_available
+      - cooldown_active
+      - pod_cpu_limit_mcores
+      - pod_memory_limit_mib
+      - cpu_limit_target
+      - memory_limit_target
+      - replica_count
+      - max_replicas
+      - current_cluster_memory_available_mb
+      - rollback_recent
+
+    conditions:
+      all:
+        # El restart ya se intentó (>= 2)
+        - metric_ref: "restart_recent"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "restarts_last_window"
+          operator: ">="
+          value: 2
+
+        - metric_ref: "current_cluster"
+          operator: "in"
+          value: ["edge", "fog"]
+
+        # Hay candidato (next_tier precalculado en derived_metrics)
+        - metric_ref: "candidate_cluster"
+          operator: "!="
+          value: ""
+
+        # Disparador: sigue degradado en ALGÚN eje (QoS / recursos / energía)
+        - any:
+            - metric_ref: "latency_ms"
+              operator: ">"
+              value: 100
+            - metric_ref: "success_rate"
+              operator: "<"
+              value: 99
+            - metric_ref: "error_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "timeout_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "request_loss_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "pod_cpu_usage_ratio"
+              operator: ">"
+              value: 0.85
+            - metric_ref: "pod_memory_usage_ratio"
+              operator: ">"
+              value: 0.85
+            - metric_ref: "power_watts"
+              operator: ">"
+              value: 10
+
+        # Capacidad del candidato (next_tier)
+        - metric_ref: "candidate_node_ready"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "candidate_cpu_percent"
+          operator: "<"
+          value: 70
+
+        - metric_ref: "candidate_memory_available_mb"
+          operator: ">"
+          value: 512
+
+        - metric_ref: "candidate_disk_usage_percent"
+          operator: "<"
+          value: 80
+
+        - metric_ref: "candidate_power_watts"
+          operator: "<"
+          value: 400
+
+        # Integridad de datos CONTEXTUAL del movimiento origen->candidato de ESTE workload.
+        # Antes era `metric: "metrics_available"`, una puerta GLOBAL cierta solo si ninguna
+        # metrica de ningun cluster estaba NO_DATA/ERROR. Eso hacia que la caida de un cluster
+        # AJENO al workload, al origen y al destino volviese D01 indisparable en toda la flota:
+        # con `edge` caido el 6-sep-2026, la escalera del `target` en fog repetia reinicios en
+        # vez de mover a cloud. D01 es la unica regla que tenia esa puerta.
+        # Ver `calculate_placement_observability()` en derived_metrics.py.
+        - metric_ref: "placement_metrics_available"
+          operator: "=="
+          value: true
+
+        - metric_ref: "cooldown_active"
+          operator: "=="
+          value: 0
+
+        # La remediación local NO PUEDE AYUDAR. Dos caminos, y basta uno.
+        - any:
+            # (a) AGOTADA: C01 y C02 ya hicieron su trabajo y no queda margen.
+            #     Camino histórico, INTACTO: es el que recorren s5/s6/s7 en fog.
+            - all:
+                # algún límite en su target ...
+                - any:
+                    - metric_ref: "pod_cpu_limit_mcores"
+                      operator: "=="
+                      value_metric_ref: "cpu_limit_target"
+                    - metric_ref: "pod_memory_limit_mib"
+                      operator: "=="
+                      value_metric_ref: "memory_limit_target"
+                # ... y réplicas al máximo
+                - metric_ref: "replica_count"
+                  operator: "=="
+                  value_metric_ref: "max_replicas"
+
+            # (b) NO DISPONIBLE: el nodo no tiene sitio, así que C01 y C02 están
+            #     VETADOS por su propia puerta `memory_available_mb > 512` y NUNCA
+            #     podrán producir la rama (a). Sin esta rama la escalera se TRUNCA
+            #     en "reinicia dos veces y ríndete", justo en el nodo donde más
+            #     falta hace mudarse (edge: 320-603 MiB, veta el 99,82 % del tiempo).
+            #     MISMO UMBRAL que C01/C02 a propósito: D01 se abre exactamente
+            #     cuando ellas se cierran, así la escalera no tiene agujero.
+            #     Solo memoria, NO `cpu_percent`: es un `rate()` que da valores
+            #     imposibles (>100 %), y en fog/cloud los 2 únicos cruces del 70 %
+            #     en 7 días fueron artefactos -> abriría el MOVE por un glitch.
+            - all:
+                - metric_ref: "current_cluster_memory_available_mb"
+                  operator: "<="
+                  value: 512
+                # GUARDA: sin ella, tras un ROLLBACK esta rama vuelve a ser cierta y
+                # D01 casa junto a B04 en el mismo ciclo. El motor ejecuta las dos
+                # (muda el workload Y lo escala a 0). El solape ya es posible hoy por
+                # la rama (a); esto evita abrirle un camino nuevo.
+                - metric_ref: "rollback_recent"
+                  operator: "=="
+                  value: 0
+
+    actions:
+      - type: "MOVE_WORKLOAD"
+        target_cluster_ref: "candidate_cluster"
+        reason: "QoS degraded: moving workload to next tier"
+
+  # ----------------------------------------------------------
+  # Excel fila 127
+  # ----------------------------------------------------------
+  - id: "D02_avoid_oscillations"
+    family: "D. QoS-aware placement"
+    decision: "Evitar oscilaciones"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Impedir movimientos repetidos edge/fog/cloud: si se supera el límite
+      de reconfiguraciones por ventana o hay cooldown activo, bloquear
+      temporalmente nuevos MOVE del workload.
+
+    metrics_used:
+      - moves_last_window
+      - cooldown_active
+      - move_age_seconds
+
+    conditions:
+      any:
+          # Las veces que se han MOVE en una ventana de 30 min -- 30 min después del último movimiento, si no se hace ninguno nuevo -- SE OBTIENE DE logs/actions.json
+        - metric_ref: "moves_last_window"
+          operator: ">"
+          value: 3
+
+          # Cada 5 miunutos pasa a 0
+        - metric_ref: "cooldown_active"
+          operator: "=="
+          value: 1
+
+    actions:
+      - type: "LOCK_POLICY_TEMPORARILY"
+        reason: "Oscillation guard: MOVE_WORKLOAD locked for this workload"
+
+  # ----------------------------------------------------------
+  # Excel fila 129
+  # ----------------------------------------------------------
+  - id: "D03_rollback_placement"
+    family: "D. QoS-aware placement"
+    decision: "Rollback placement"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Deshacer un MOVE reciente que no ha mejorado el sistema: si tras la ventana de
+      estabilización el workload SIGUE degradado en cualquiera de los 3 ejes (QoS /
+      recursos / energía), devolver el workload a su cluster anterior (previous_cluster).
+
+    metrics_used:
+      - recent_move
+      - move_age_seconds
+      - previous_cluster
+      - success_rate
+      - error_rate
+      - timeout_rate
+      - request_loss_rate
+      - pod_status
+      - waiting_reason
+      - restart_rate_5m
+      - pod_cpu_usage_ratio
+      - pod_memory_usage_ratio
+      - power_watts
+
+    conditions:
+      all:
+
+        # Hay un MOVE candidato a rollback (edad dentro de la ventana de
+        # observación y pasada la estabilización; ver config stability.*)
+        - metric_ref: "recent_move"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "previous_cluster"
+          operator: "!="
+          value: ""
+
+        # El MOVE no mejoró: sigue degradado en ALGÚN eje (QoS / recursos / energía)
+        - any:
+            # NOTA (2026-08-24): la pata `latency_ms > 100` se ELIMINA de D03 y B04.
+            # Las dos juzgan el RESULTADO de una accion previa (`recent_move` / `rollback_recent`),
+            # y la latencia esta dominada por el coste de esa misma accion: medido, un MOVE deja el
+            # servicio a 106-150 ms durante ~3 min con linea base de 56 ms (p50) y 75,7 (max), y en
+            # los primeros 40 s el asentamiento (206-289 ms) es INDISTINGUIBLE de la averia real
+            # (265-297 ms) -> ningun umbral separa las dos poblaciones. Censo del historico: de 84
+            # ROLLBACK y 42 ISOLATE, la latencia era la UNICA pata en 5 y 4; entre ellas los 3 runs
+            # espureos de s7_d (2026-08-22) y el apagon de s5_e (2026-08-09, ISOLATE con 101,8 ms
+            # sobre un servicio al 98 %). La latencia SIGUE en B01/C01/C02/D01/G01/H01, que juzgan
+            # estado y no el resultado de una accion.
+            - metric_ref: "success_rate"
+              operator: "<"
+              value: 99
+            - metric_ref: "error_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "timeout_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "request_loss_rate"
+              operator: ">"
+              value: 1
+            - metric_ref: "pod_status"
+              operator: "!="
+              value: "Running"
+            - metric_ref: "waiting_reason"
+              operator: "in"
+              value:
+                - "CrashLoopBackOff"
+                - "ImagePullBackOff"
+                - "ErrImagePull"
+                - "CreateContainerConfigError"
+                - "CreateContainerError"
+            # NOTA (2026-08-25): la ventana pasa de 15m a 5m (`restart_rate_15m` -> `restart_rate_5m`).
+            # La hoja SE MANTIENE; lo que cambia es que ahora habla del PRESENTE. Los 5 min =
+            # `restart_observation_seconds`, el tiempo que el propio controller se da para juzgar si un
+            # reinicio funciono, asi que la metrica queda en la misma escala en la que decide el motor.
+            # QUE CUENTA: reinicios IN SITU del contenedor (la kubelet matando por liveness), NO los
+            # RESTART_WORKLOAD del controller -- un rollout crea pod nuevo y su contador nace en 0.
+            # Sumados sobre TODAS las replicas (tras C02x2 son 3 pods -> el triple de cuenta con la
+            # misma averia) y extrapolados por `increase()`, que devuelve decimales: un "> 6" real es
+            # "> ~5,75".
+            # POR QUE 15m ERA DEMASIADO: en `s7d-20260824-234748` el valor fue 6.263095238095238
+            # IDENTICO en el ROLLBACK (t+942) y en el ISOLATE (t+1040), 98 s aparte -- congelado, porque
+            # procedia de 6 reinicios de t+540..870 en CUATRO pods que ya estaban muertos. La averia se
+            # habia retirado en t+854 y los pods vivos marcaban restartCount = 0: se apago un servicio
+            # sano por un recuerdo de 15 minutos. Con ventana de 5m ese instante da 4,19 y 4,27, por
+            # debajo del umbral, y la escalera se habria parado en el MOVE como declara el escenario.
+            # CENSO del historico (84.298 eventos): esta hoja fue la UNICA de salud en 3 de 100 D03 y
+            # 3 de 52 B04 -- 3 incidentes, y los tres produjeron un ROLLBACK y su ISOLATE.
+            - metric_ref: "restart_rate_5m"
+              operator: ">"
+              value: 6
+            - metric_ref: "pod_cpu_usage_ratio"
+              operator: ">"
+              value: 0.85
+            - metric_ref: "pod_memory_usage_ratio"
+              operator: ">"
+              value: 0.85
+            - metric_ref: "power_watts"
+              operator: ">"
+              value: 10
+
+    actions:
+      - type: "ROLLBACK_PLACEMENT"
+        target_cluster_ref: "previous_cluster"
+        reason: "Recent MOVE did not improve QoS: rolling back placement"
+
+  # ----------------------------------------------------------
+  # Excel fila 122
+  # ----------------------------------------------------------
+  - id: "E01_connectivity_fault"
+    family: "E. Multi-cluster connectivity"
+    decision: "Detectar posible fallo de conectividad o service discovery"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Distinguir fallo de aplicación frente a fallo de red/Submariner/DNS:
+      si el pod está sano pero las probes fallan, alertar sin reiniciar.
+
+    metrics_used:
+      - cloudprober_up
+      - success_rate
+      - error_rate
+      - timeout_rate
+      - request_loss_rate
+      - pod_status
+      - pod_ready
+      - direct_reachability
+
+    conditions:
+      all:
+        - metric: "cloudprober_up"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "pod_status"
+          operator: "=="
+          value: "Running"
+
+        - metric_ref: "pod_ready"
+          operator: "=="
+          value: 1
+
+        # La probe por NOMBRE (service discovery) falla de forma SEVERA en algún
+        # eje QoS. Umbrales al 50 (no al 99/1): un fallo real de DNS/Lighthouse
+        # deja de resolver para TODAS las peticiones (~0% de éxito); una caída
+        # parcial (p. ej. 98% por presión de CPU) es territorio de B01/B02, no de
+        # conectividad. Con <99 E01 disparaba en falso y su BLOCK_RESTART retrasó
+        # ~50s la reparación de B02 (medido en s3, run s3-20260720-220631).
+        - any:
+            - metric_ref: "success_rate"
+              operator: "<"
+              value: 50
+
+            - metric_ref: "error_rate"
+              operator: ">"
+              value: 50
+
+            - metric_ref: "timeout_rate"
+              operator: ">"
+              value: 50
+
+            - metric_ref: "request_loss_rate"
+              operator: ">"
+              value: 50
+
+        # ...pero el alcance DIRECTO por IP (sonda del controller, bypass del
+        # service discovery) SÍ responde -> la app está viva; el fallo es de
+        # DNS/Submariner/Lighthouse, no de la app -> NO reiniciar (BLOCK_RESTART).
+        # Si la IP directa TAMBIÉN falla (direct_reachability==0) -> fallo de app
+        # -> E01 no dispara -> B01 reinicia. En el on-demand este valor está
+        # overrideado a 0 por defecto (E01 dormido); ponlo a 1 para probar E01.
+        - metric_ref: "direct_reachability"
+          operator: "=="
+          value: 1
+        # El discriminador REAL: E01 afirma "fallo de DNS/Lighthouse", asi que lo COMPRUEBA.
+        # Antes lo deducia de las dos hojas anteriores, y esa deduccion se rompe siempre que
+        # la app va lenta: en s7_b (CPU asfixiada) disparo 9-16 veces por run y bloqueo hasta
+        # 9 reinicios que SI hacian falta. 0 = el nombre no resuelve, o resuelve a una IP que
+        # ya no es la del Service (discovery rancio). Ver resolve_clusterset_name.
+        - metric_ref: "dns_resolves"
+          operator: "=="
+          value: 0
+
+    actions:
+      - type: "ALERT_ONLY"
+        severity: "warning"
+        reason: "Pod healthy and reachable by IP but service-discovery probe failing: aggregated DNS / Lighthouse fault"
+      - type: "BLOCK_RESTART"
+        reason: "Connectivity/service-discovery fault: suppress restart of a healthy workload"
+
+  # ----------------------------------------------------------
+  # Excel fila 130
+  # ----------------------------------------------------------
+  - id: "G01_unknown_degradation"
+    family: "G. Unknown degradation"
+    decision: "Detectar degradación no explicada"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      No inventar acciones cuando la causa no está clara: latencia alta con
+      CPU/RAM/energía normales y servicio correcto puede indicar DNS/Submariner/red.
+
+    metrics_used:
+      - latency_ms
+      - success_rate
+      - timeout_rate
+      - error_rate
+      - pod_status
+      - current_cluster_cpu_percent
+      - current_cluster_memory_available_mb
+      - pod_cpu_usage_ratio
+      - pod_memory_usage_ratio
+      - current_cluster_power_watts
+      - power_watts
+
+    conditions:
+      all:
+
+        - metric_ref: "latency_ms"
+          operator: ">"
+          value: 100
+
+        - metric_ref: "success_rate"
+          operator: ">="
+          value: 99
+
+        - metric_ref: "timeout_rate"
+          operator: "<="
+          value: 1
+
+        - metric_ref: "error_rate"
+          operator: "<="
+          value: 1
+
+        - metric_ref: "pod_status"
+          operator: "=="
+          value: "Running"
+
+        - metric_ref: "current_cluster_cpu_percent"
+          operator: "<"
+          value: 70
+
+        # 256 (antes 512): con 512, un nodo edge con ~367 MiB libres dejaba a G01
+        # ciego (latencia alta que no reportaba nadie: zona muerta entre esta guarda
+        # y los umbrales de presión de A03 — visto en vivo el 2026-07-03 11:10).
+        - metric_ref: "current_cluster_memory_available_mb"
+          operator: ">"
+          value: 256
+
+        - metric_ref: "pod_cpu_usage_ratio"
+          operator: "<="
+          value: 0.8
+
+        - metric_ref: "pod_memory_usage_ratio"
+          operator: "<="
+          value: 0.8
+
+        # Energía también normal: cluster sin presión (corregido <400, el Excel
+        # ponía >400) y pod por debajo de su umbral.
+        - metric_ref: "current_cluster_power_watts"
+          operator: "<"
+          value: 400
+
+        - metric_ref: "power_watts"
+          operator: "<"
+          value: 10
+
+    actions:
+      - type: "ALERT_ONLY"
+        severity: "info"
+        reason: "Unexplained degradation: high latency with healthy pod and normal resources"
+
+  # ----------------------------------------------------------
+  # Excel fila 132
+  # ----------------------------------------------------------
+  - id: "H01_energy_aware_move"
+    family: "H. Energy-aware optimization"
+    decision: "Mover workload a cluster energéticamente más eficiente"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Reducir la energía estimada del workload sin degradar QoS. La energía
+      es una señal relativa (Kepler usa trained power models).
+
+    metrics_used:
+      - energy_metrics_available
+      - energy_candidate_cluster
+      - energy_saving_percent
+      - current_cluster_power_watts
+      - energy_candidate_power_watts
+      - latency_ms
+      - success_rate
+      - timeout_rate
+      - cooldown_active
+
+    conditions:
+      all:
+        - metric: "energy_metrics_available"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "energy_candidate_cluster"
+          operator: "!="
+          value: ""
+
+        # Mejora energética no marginal
+        - metric_ref: "energy_saving_percent"
+          operator: ">"
+          value: 15
+
+        # QoS actual saludable (no mover si hay fallo de salud)
+        - metric_ref: "success_rate"
+          operator: ">="
+          value: 99
+
+        - metric_ref: "timeout_rate"
+          operator: "<="
+          value: 1
+
+        - metric_ref: "latency_ms"
+          operator: "<="
+          value: 100
+
+        # Capacidad del candidato
+        - metric_ref: "energy_candidate_node_ready"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "energy_candidate_cpu_percent"
+          operator: "<"
+          value: 70
+
+        - metric_ref: "energy_candidate_memory_available_mb"
+          operator: ">"
+          value: 512
+
+        - metric_ref: "cooldown_active"
+          operator: "=="
+          value: 0
+
+    actions:
+      - type: "MOVE_WORKLOAD"
+        target_cluster_ref: "energy_candidate_cluster"
+        reason: "Energy saving available without QoS degradation"
+
+  # ----------------------------------------------------------
+  # H02 — coste por franja horaria y geografia. REGLA 16.
+  # ----------------------------------------------------------
+  - id: "H02_cost_aware_move"
+    family: "H. Cost / energy optimization"
+    decision: "Mover workload a un cluster mas barato, si la ventaja amortiza la mudanza"
+    enabled: true
+    generic: true
+    applies_to: "workloads"
+
+    objective: >
+      Reducir el coste de compute reubicando el workload en un cluster cuya franja horaria
+      local es mas barata, SIN degradar la QoS y SOLO si la ventaja va a durar lo suficiente
+      para amortizar lo que cuesta mudarse. Computar de dia cuesta mas que de noche; si en
+      Europa es de dia, Los Angeles esta en su noche y sale mas barato. Pero mover tambien
+      cuesta, y esta regla compara las dos cosas en las mismas unidades:
+
+          cost_net_saving = (precio_aqui - precio_alli) x horas_hasta_el_cambio - move_cost
+
+      Despejando sale un TIEMPO MINIMO DE PERMANENCIA: con 1,00/0,40 y move_cost 0,20 son
+      20 min. Por debajo de eso la regla se ABSTIENE, y esa abstencion no es un caso
+      especial del codigo — es la aritmetica. La tabla vive en `cost_config.yaml`.
+
+      NO TIENE PRECONDICION DE AVERIA, igual que H01: dispara sobre un sistema SANO. Y a
+      diferencia de H01, su condicion cambia CON EL RELOJ, asi que sin el interruptor
+      maestro `cost.enabled` dispararia sola al cruzar la frontera de hora en medio de
+      cualquier campaña desatendida. `cost_metrics_available` ES ese interruptor: con la
+      tabla apagada o incompleta vale 0 y la regla es INDISPARABLE por construccion, no
+      por umbral.
+
+    metrics_used:
+      - cost_metrics_available
+      - cost_candidate_cluster
+      - cost_price_current
+      - cost_candidate_price
+      - cost_hours_until_change
+      - cost_net_saving
+      - success_rate
+      - timeout_rate
+      - latency_ms
+      - cooldown_active
+
+    conditions:
+      all:
+        # INTERRUPTOR MAESTRO. Primero a proposito: es la puerta que hace la regla
+        # indisparable mientras nadie enciende la tabla.
+        - metric: "cost_metrics_available"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "cost_candidate_cluster"
+          operator: "!="
+          value: ""
+
+        # LA PUERTA. Ahorro sobre la ventaja restante MENOS el coste de mudarse. Es la
+        # unica condicion que separa `s8_b_cost_move` de `s8_c_cost_abstain`: en las dos
+        # existe un candidato elegible y mas barato, la QoS esta sana y no hay cooldown;
+        # lo que cambia es cuanto DURA la ventaja.
+        - metric_ref: "cost_net_saving"
+          operator: ">"
+          value: 0
+
+        # QoS actual saludable: el coste se optimiza solo si no se paga en servicio.
+        # Mismas puertas que H01, con el mismo motivo y los mismos umbrales.
+        - metric_ref: "success_rate"
+          operator: ">="
+          value: 99
+
+        - metric_ref: "timeout_rate"
+          operator: "<="
+          value: 1
+
+        - metric_ref: "latency_ms"
+          operator: "<="
+          value: 100
+
+        # Capacidad del candidato. Replican las puertas que el filtro de elegibilidad de
+        # `derived_metrics` ya aplica al elegirlo: si la eleccion y la validacion no
+        # coinciden, la regla se autoveta en silencio (fue el bloqueo n 2 de H01, 25-08).
+        - metric_ref: "cost_candidate_node_ready"
+          operator: "=="
+          value: 1
+
+        - metric_ref: "cost_candidate_cpu_percent"
+          operator: "<"
+          value: 70
+
+        - metric_ref: "cost_candidate_memory_available_mb"
+          operator: ">"
+          value: 512
+
+        - metric_ref: "cooldown_active"
+          operator: "=="
+          value: 0
+
+    actions:
+      - type: "MOVE_WORKLOAD"
+        target_cluster_ref: "cost_candidate_cluster"
+        reason: "Cheaper time-of-day price band, and the advantage amortizes the move"

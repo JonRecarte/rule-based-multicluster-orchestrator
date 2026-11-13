@@ -1,0 +1,113 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: orchestrator-state
+  namespace: rule-based-orchestrator
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rule-based-orchestrator
+  namespace: rule-based-orchestrator
+spec:
+  selector:
+    app: rule-based-multicluster-orchestrator
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rule-based-multicluster-orchestrator
+  namespace: rule-based-orchestrator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rule-based-multicluster-orchestrator
+  template:
+    metadata:
+      labels:
+        app: rule-based-multicluster-orchestrator
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: orchestrator
+          image: ghcr.io/jonrecarte/rule-based-multicluster-orchestrator:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8090
+          volumeMounts:
+            - name: config
+              mountPath: /app/config.yaml
+              subPath: config.yaml
+              readOnly: true
+            - name: config
+              mountPath: /app/rules.yaml
+              subPath: rules.yaml
+              readOnly: true
+            - name: config
+              mountPath: /app/metrics.yaml
+              subPath: metrics.yaml
+              readOnly: true
+            - name: config
+              mountPath: /app/actions.yaml
+              subPath: actions.yaml
+              readOnly: true
+            - name: config
+              mountPath: /app/cost_config.yaml
+              subPath: cost_config.yaml
+              readOnly: true
+            - name: state
+              mountPath: /app/logs
+            - name: kubeconfigs
+              mountPath: /kube
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /api/state
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+      volumes:
+        - name: config
+          configMap:
+            name: orchestrator-config
+        - name: state
+          persistentVolumeClaim:
+            claimName: orchestrator-state
+        - name: kubeconfigs
+          secret:
+            secretName: orchestrator-kubeconfigs

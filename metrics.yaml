@@ -1,0 +1,995 @@
+version: "p0-f6-metrics-generic-clusters-v2-a04-swap"
+
+global_metrics:
+
+  prometheus_up:
+    source: "controller"
+    type: "boolean"
+    collection: "internal"
+    description: "1 if the controller can query Prometheus successfully."
+
+  cloudprober_up:
+    source: "prometheus"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: true
+    promql: |
+      max(up{job="cloudprober", namespace="p0-measurement"})
+    default_if_missing: 0
+
+  energy_metrics_available:
+    source: "kepler"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      count(up{job="p0-kepler"} == 1) == bool 4
+    default_if_missing: 0
+
+  # Plano de control de Karmada. Es GLOBAL (corre una vez en karmada-system,
+  # no por cluster miembro): la query no lleva label cluster. Vale 0 si CUALQUIER
+  # componente del control plane (etcd/apiserver/aggregated-apiserver/
+  # controller-manager/scheduler/webhook/kube-controller-manager) no está Ready.
+  # Cableada en A01 como `metric:` global -> si cae, dispara A01 en TODOS los
+  # clusters (bloqueo fleet-wide por unión, misma lógica que prometheus_up en A02).
+  karmada_control_plane_ready:
+    source: "kube-state-metrics"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      min(
+        max by(pod) (
+          kube_pod_status_ready{
+            namespace="karmada-system",
+            condition="true",
+            pod=~"etcd.*|karmada-apiserver.*|karmada-aggregated-apiserver.*|karmada-controller-manager.*|karmada-scheduler.*|karmada-webhook.*|kube-controller-manager.*"
+          }
+        )
+      )
+    default_if_missing: 0
+
+cluster_metric_templates:
+
+  # ---- Estado del nodo (A. Environment control, Excel fila 121) ----
+
+  node_ready:
+    source: "kube-state-metrics"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      min(
+        kube_node_status_condition{
+          job="p0-remote-kube-state-metrics",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          condition="Ready",
+          status="true"
+        }
+      )
+    default_if_missing: 0
+
+  # ---- Fabric de conectividad multi-cluster: Submariner / Lighthouse ----
+  # (A. Environment control). Booleanos por cluster desde kube-state-metrics.
+  # El AGREGADO es el gate de A01; los componentes individuales se capturan
+  # como diagnóstico (qué pieza ha caído). default 0 = fail-safe (si no se ve
+  # -> se asume caído -> A01 bloquea; A02 ya cubre el caso "KSM no observable").
+
+  submariner_control_plane_ready:
+    source: "kube-state-metrics"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      min(
+        max by(pod) (
+          kube_pod_status_ready{
+            namespace="submariner-operator",
+            condition="true",
+            cluster="{{ cluster.prometheus_cluster_label }}",
+            pod=~"submariner-(gateway|routeagent|lighthouse-agent|lighthouse-coredns|operator|metrics-proxy).*"
+          }
+        )
+      )
+    default_if_missing: 0
+
+  submariner_gateway_ready:
+    source: "kube-state-metrics"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        kube_pod_status_ready{
+          namespace="submariner-operator",
+          condition="true",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          pod=~"submariner-gateway.*"
+        }
+      )
+    default_if_missing: 0
+
+  submariner_routeagent_ready:
+    source: "kube-state-metrics"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        kube_pod_status_ready{
+          namespace="submariner-operator",
+          condition="true",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          pod=~"submariner-routeagent.*"
+        }
+      )
+    default_if_missing: 0
+
+  lighthouse_agent_ready:
+    source: "kube-state-metrics"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        kube_pod_status_ready{
+          namespace="submariner-operator",
+          condition="true",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          pod=~"submariner-lighthouse-agent.*"
+        }
+      )
+    default_if_missing: 0
+
+  lighthouse_coredns_ready:
+    source: "kube-state-metrics"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        kube_pod_status_ready{
+          namespace="submariner-operator",
+          condition="true",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          pod=~"submariner-lighthouse-coredns.*"
+        }
+      )
+    default_if_missing: 0
+
+  kepler_up:
+    source: "kepler"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(up{
+        job="p0-kepler",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      })
+    default_if_missing: 0
+
+  node_exporter_up:
+    source: "node-exporter"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(up{
+        job="p0-remote-node-exporter",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      })
+    default_if_missing: 0
+
+  kube_state_metrics_up:
+    source: "kube-state-metrics"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(up{
+        job="p0-remote-kube-state-metrics",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      })
+    default_if_missing: 0
+
+  kubelet_cadvisor_up:
+    source: "kubelet-cadvisor"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(up{
+        job="p0-remote-kubelet-cadvisor",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      })
+    default_if_missing: 0
+
+  cpu_percent:
+    source: "node-exporter"
+    type: "percent"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      100 *
+      sum by(cluster) (
+        rate(node_cpu_seconds_total{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          mode!~"idle|iowait"
+        }[1m])
+      )
+      /
+      count by(cluster) (
+        node_cpu_seconds_total{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          mode="idle"
+        }
+      )
+    # Sin default_if_missing: ausencia de dato -> NO_DATA (no un 0 fantasma que
+    # haría que una guarda "hay sitio" (cpu < 70) se satisfaga por falta de dato).
+
+  memory_available_mb:
+    source: "node-exporter"
+    type: "MiB"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      node_memory_MemAvailable_bytes{
+        job="p0-remote-node-exporter",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      } / 1024 / 1024
+    # Sin default_if_missing: si el cluster no es observable (caído/particionado) la métrica
+    # queda NO_DATA, NO un 0 fantasma que dispararía A03 (0 < 200 = "memoria crítica"). s7 2026-07-24.
+
+  # ---- Presión de recursos (A. Environment control, Excel fila 124) ----
+
+  memory_used_percent:
+    source: "node-exporter"
+    type: "percent"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      100 * (
+        1 -
+        node_memory_MemAvailable_bytes{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}"
+        }
+        /
+        node_memory_MemTotal_bytes{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}"
+        }
+      )
+    default_if_missing: 0
+
+  disk_usage_percent:
+    source: "node-exporter"
+    type: "percent"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        100 * (
+          1 -
+          node_filesystem_avail_bytes{
+            job="p0-remote-node-exporter",
+            cluster="{{ cluster.prometheus_cluster_label }}",
+            mountpoint="/",
+            fstype!~"tmpfs|overlay|squashfs"
+          }
+          /
+          node_filesystem_size_bytes{
+            job="p0-remote-node-exporter",
+            cluster="{{ cluster.prometheus_cluster_label }}",
+            mountpoint="/",
+            fstype!~"tmpfs|overlay|squashfs"
+          }
+        )
+      )
+    # Sin default_if_missing: ausencia -> NO_DATA (evita "hay sitio" (disk < 80) fantasma).
+
+  network_rx_bps:
+    source: "node-exporter"
+    type: "bits_per_second"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      8 * sum(
+        rate(node_network_receive_bytes_total{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          device!~"lo|veth.*|cni.*|flannel.*|cali.*|tunl.*|vxlan.*|docker.*|kube.*"
+        }[1m])
+      )
+    default_if_missing: 0
+
+  network_tx_bps:
+    source: "node-exporter"
+    type: "bits_per_second"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      8 * sum(
+        rate(node_network_transmit_bytes_total{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          device!~"lo|veth.*|cni.*|flannel.*|cali.*|tunl.*|vxlan.*|docker.*|kube.*"
+        }[1m])
+      )
+    default_if_missing: 0
+
+  power_watts:
+    source: "kepler"
+    type: "watts"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        rate(kepler_node_package_joules_total{
+          job="p0-kepler",
+          cluster="{{ cluster.prometheus_cluster_label }}"
+        }[1m])
+      )
+    # Sin default_if_missing: ausencia -> NO_DATA (evita "hay sitio" (power < 400) fantasma).
+
+  energy_joules_window:
+    source: "kepler"
+    type: "joules"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        increase(kepler_node_package_joules_total{
+          job="p0-kepler",
+          cluster="{{ cluster.prometheus_cluster_label }}"
+        }[5m])
+      )
+    default_if_missing: 0
+
+  # ---- A04: presion activa de swap (A. Environment control) ----
+  #
+  # Ocho metricas de PAGINACION y de su IMPACTO. Las consume A04_active_swap_pressure, que
+  # exige las dos cosas a la vez: actividad de swap Y evidencia de que esa actividad esta
+  # haciendo dano al nodo (CPU de kernel o PSI de memoria). Swap ocupado sin paginacion NO es
+  # thrashing y no debe bloquear nada.
+  #
+  # NINGUNA lleva `default_if_missing`. Un 0 fantasma en una metrica de presion es peor que no
+  # tenerla: haria creer a A04 que el nodo respira cuando en realidad no se ha podido medir. La
+  # ausencia se queda en NO_DATA y la derivada `a04_metrics_available` la convierte en un
+  # bloqueo explicito a traves de A02.
+  #
+  # Ventana [1m] en las tasas, la convencion de las metricas operativas del controller (la
+  # misma que `cpu_percent`): [5m] suavizaria de mas un fenomeno que arranca en segundos.
+
+  swap_total_mb:
+    source: "node-exporter"
+    type: "MiB"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      node_memory_SwapTotal_bytes{
+        job="p0-remote-node-exporter",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      } / 1024 / 1024
+
+  swap_used_mb:
+    source: "node-exporter"
+    type: "MiB"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      (
+        node_memory_SwapTotal_bytes{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}"
+        }
+        -
+        node_memory_SwapFree_bytes{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}"
+        }
+      ) / 1024 / 1024
+
+  swap_used_percent:
+    source: "node-exporter"
+    type: "percent"
+    collection: "promql_scalar"
+    required: false
+    # `clamp_min(..., 1)` evita la division por cero cuando el swap esta DESHABILITADO
+    # (SwapTotal=0), que es un estado valido y no un error.
+    promql: |
+      100 *
+      (
+        node_memory_SwapTotal_bytes{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}"
+        }
+        -
+        node_memory_SwapFree_bytes{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}"
+        }
+      )
+      /
+      clamp_min(
+        node_memory_SwapTotal_bytes{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}"
+        }, 1
+      )
+
+  swap_in_pages_s:
+    source: "node-exporter"
+    type: "pages_per_second"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      rate(node_vmstat_pswpin{
+        job="p0-remote-node-exporter",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      }[1m])
+
+  swap_out_pages_s:
+    source: "node-exporter"
+    type: "pages_per_second"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      rate(node_vmstat_pswpout{
+        job="p0-remote-node-exporter",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      }[1m])
+
+  cpu_system_percent:
+    source: "node-exporter"
+    type: "percent"
+    collection: "promql_scalar"
+    required: false
+    # CPU en modo SISTEMA: la firma de paginacion/E-S, no de trabajo util.
+    promql: |
+      100 *
+      sum by(cluster) (
+        rate(node_cpu_seconds_total{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          mode="system"
+        }[1m])
+      )
+      /
+      count by(cluster) (
+        node_cpu_seconds_total{
+          job="p0-remote-node-exporter",
+          cluster="{{ cluster.prometheus_cluster_label }}",
+          mode="idle"
+        }
+      )
+
+  memory_psi_some_percent:
+    source: "node-exporter"
+    type: "percent"
+    collection: "promql_scalar"
+    required: false
+    # PSI "some": % de tiempo en que AL MENOS UNA tarea espera por memoria.
+    promql: |
+      100 *
+      rate(node_pressure_memory_waiting_seconds_total{
+        job="p0-remote-node-exporter",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      }[1m])
+
+  memory_psi_full_percent:
+    source: "node-exporter"
+    type: "percent"
+    collection: "promql_scalar"
+    required: false
+    # PSI "full": % de tiempo en que TODAS las tareas estan paradas por memoria. Es la senial
+    # mas dura de las tres: el nodo no avanza.
+    promql: |
+      100 *
+      rate(node_pressure_memory_stalled_seconds_total{
+        job="p0-remote-node-exporter",
+        cluster="{{ cluster.prometheus_cluster_label }}"
+      }[1m])
+
+workload_metric_templates:
+
+  latency_ms:
+    source: "cloudprober"
+    type: "milliseconds"
+    collection: "promql_scalar"
+    required: true
+    promql: |
+      (
+        sum by (probe, dst) (
+          rate(latency{
+            job="cloudprober",
+            probe="{{ workload.cloudprober_probe }}"
+          }[1m])
+        )
+        /
+        sum by (probe, dst) (
+          rate(success{
+            job="cloudprober",
+            probe="{{ workload.cloudprober_probe }}"
+          }[1m])
+        )
+      ) / 1000
+
+  success_rate:
+    source: "cloudprober"
+    type: "percent"
+    collection: "promql_scalar"
+    required: true
+    promql: |
+      100 *
+      sum by (probe, dst) (
+        rate(success{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}"
+        }[1m])
+      )
+      /
+      sum by (probe, dst) (
+        rate(total{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}"
+        }[1m])
+      )
+
+  error_rate:
+    source: "cloudprober"
+    type: "percent"
+    collection: "promql_scalar"
+    required: true
+    promql: |
+      100 *
+      sum by (probe, dst) (
+        rate(failure{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}"
+        }[1m])
+      )
+      /
+      sum by (probe, dst) (
+        rate(total{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}"
+        }[1m])
+      )
+
+  timeout_rate:
+    source: "cloudprober"
+    type: "percent"
+    collection: "promql_scalar"
+    required: true
+    promql: |
+      100 *
+      sum by (probe, dst) (
+        rate(timeouts{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}"
+        }[1m])
+      )
+      /
+      sum by (probe, dst) (
+        rate(total{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}"
+        }[1m])
+      )
+
+  # IP actual del pod del workload, para la sonda directa por IP del controller
+  # (discriminador de E01; direct_reachability se calcula como métrica DERIVADA).
+  # Se prefiere un pod READY (join con kube_pod_status_ready==1); con varias
+  # réplicas, parse_prometheus_value toma la primera serie (una ready, o cualquiera).
+  # Sin default_if_missing: sin IP -> NO_DATA -> la derivada lo trata como 0.
+  # ClusterIP VIGENTE del Service en el cluster que aloja el workload. Lo consume la derivada
+  # dns_resolves: si el nombre de clusterset resuelve a otra IP, el service-discovery esta
+  # rancio (es el fallo del 17-ago que se llevo tres runs de s6_f) y ESO si es cosa de E01.
+  # Sin default_if_missing: sin dato -> la derivada solo comprueba que resuelva.
+  service_cluster_ip:
+    source: "kube-state-metrics"
+    type: "string"
+    collection: "promql_label"
+    label: "cluster_ip"
+    required: false
+    promql: |
+      kube_service_info{
+        job="p0-remote-kube-state-metrics",
+        namespace="{{ workload.namespace }}",
+        service="{{ workload.name }}"
+      }
+
+  pod_ip:
+    source: "kube-state-metrics"
+    type: "string"
+    collection: "promql_label"
+    label: "pod_ip"
+    required: false
+    promql: |
+      kube_pod_info{
+        job="p0-remote-kube-state-metrics",
+        namespace="{{ workload.namespace }}",
+        pod=~"{{ workload.deployment }}.*"
+      }
+      * on(namespace, pod) group_left()
+      (
+        kube_pod_status_ready{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          condition="true"
+        } == 1
+      )
+
+  throughput_probes_per_min:
+    source: "cloudprober"
+    type: "probes_per_minute"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      60 *
+      sum by (probe, dst) (
+        rate(total{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}"
+        }[1m])
+      )
+    default_if_missing: 0
+
+  http_200_per_min:
+    source: "cloudprober"
+    type: "responses_per_minute"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      60 *
+      sum by (probe, dst) (
+        rate(resp_code{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}",
+          code="200"
+        }[1m])
+      )
+    default_if_missing: 0
+
+  failures_per_min:
+    source: "cloudprober"
+    type: "failures_per_minute"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      60 *
+      sum by (probe, dst) (
+        rate(failure{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}"
+        }[1m])
+      )
+    default_if_missing: 0
+
+  timeouts_per_min:
+    source: "cloudprober"
+    type: "timeouts_per_minute"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      60 *
+      sum by (probe, dst) (
+        rate(timeouts{
+          job="cloudprober",
+          probe="{{ workload.cloudprober_probe }}"
+        }[1m])
+      )
+    default_if_missing: 0
+
+  current_cluster:
+    source: "kube-state-metrics"
+    type: "string"
+    collection: "promql_label"
+    label: "cluster"
+    required: true
+    promql: |
+      sum by (cluster) (
+        kube_pod_info{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*"
+        }
+      )
+
+  pod_status:
+    source: "kube-state-metrics"
+    type: "string"
+    collection: "promql_label"
+    label: "phase"
+    required: true
+    promql: |
+      kube_pod_status_phase{
+        job="p0-remote-kube-state-metrics",
+        namespace="{{ workload.namespace }}",
+        pod=~"{{ workload.deployment }}.*",
+        phase=~"Running|Pending|Failed|Succeeded|Unknown"
+      } == 1
+    default_if_missing: "Unknown"
+
+  waiting_reason:
+    source: "kube-state-metrics"
+    type: "string"
+    collection: "promql_label"
+    label: "reason"
+    required: false
+    promql: |
+      kube_pod_container_status_waiting_reason{
+        job="p0-remote-kube-state-metrics",
+        namespace="{{ workload.namespace }}",
+        pod=~"{{ workload.deployment }}.*"
+      } == 1
+    default_if_missing: ""
+
+  container_restart_count:
+    source: "kube-state-metrics"
+    type: "count"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        kube_pod_container_status_restarts_total{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*"
+        }
+      )
+    default_if_missing: 0
+
+  restart_rate_5m:
+    source: "kube-state-metrics"
+    type: "count"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        increase(kube_pod_container_status_restarts_total{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*"
+        }[5m])
+      )
+    default_if_missing: 0
+
+  pod_ready:
+    source: "kube-state-metrics"
+    type: "boolean"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        kube_pod_status_ready{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          condition="true"
+        }
+      )
+    default_if_missing: 0
+
+  # ---- Capacity adaptation (C. Detectar necesidad de escalar, Excel fila 128) ----
+
+  replica_count:
+    source: "kube-state-metrics"
+    type: "count"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        kube_deployment_spec_replicas{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          deployment="{{ workload.deployment }}"
+        }
+      )
+    # Sin default_if_missing: ausencia -> NO_DATA (evita "queda capacidad horizontal"
+    # (replica_count < max_replicas) fantasma con un 0).
+
+  ready_replicas:
+    source: "kube-state-metrics"
+    type: "count"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        kube_deployment_status_replicas_ready{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          deployment="{{ workload.deployment }}"
+        }
+      )
+    default_if_missing: 0
+
+  pod_cpu_usage_ratio:
+    # OJO CON EL OPERADOR: `rate[1m]` y NO `irate[1m]`. MEDIDO el 2026-07-30 con una carga de CPU
+    # CONSTANTE durante 8 min: `irate` leyo 0 mcores DOS VECES mientras `rate[1m]` marcaba 200m en
+    # el mismo instante, y su coeficiente de variacion fue del 66,6 % (rango 0-431 mcores). La causa
+    # es que `irate` usa SOLO las dos ultimas muestras de la ventana, y el scrape remoto de cAdvisor
+    # llega a intervalos irregulares (medido: 12, 17, 20, 21 y 30 s con scrapeInterval de 15 s):
+    # cuando esas dos muestras coinciden, devuelve cero. Un lazo que compara contra un umbral fijo
+    # (0,85) no puede decidir sobre una senal asi: B02, C01 y C02 se encienden y se apagan solos.
+    # `rate[1m]` promedia sobre la ventana entera (CV 24,6 %) y su cascada de caida al retirar la
+    # carga es exacta, asi que es fiable. Coste: ~1 min mas de latencia de deteccion.
+    source: "kubelet/cAdvisor + kube-state-metrics"
+    type: "ratio"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        rate(container_cpu_usage_seconds_total{
+          job="p0-remote-kubelet-cadvisor",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          container!="",
+          container!="POD"
+        }[1m])
+      )
+      /
+      sum(
+        kube_pod_container_resource_limits{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          resource="cpu"
+        }
+      )
+    default_if_missing: 0
+
+  pod_memory_usage_ratio:
+    source: "kubelet/cAdvisor + kube-state-metrics"
+    type: "ratio"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        container_memory_working_set_bytes{
+          job="p0-remote-kubelet-cadvisor",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          container!="",
+          container!="POD"
+        }
+        and on(namespace, pod)
+        kube_pod_container_resource_limits{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          resource="memory"
+        }
+      )
+      /
+      sum(
+        kube_pod_container_resource_limits{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          resource="memory"
+        }
+      )
+    # `and on(namespace,pod) kube_pod_container_resource_limits` filtra working_set a
+    # pods VIVOS: tras un restart, el gauge working_set del pod viejo sobrevive ~5 min
+    # en Prometheus (staleness) mientras KSM lo suelta al instante -> ratio >1 (medido
+    # 1.074 durante 4 min, s4a 2026-07-21). Sin esto la versión C escalaría de más (la
+    # dilución de C02 no bajaría de 0.85 con la serie obsoleta inflando el agregado).
+    default_if_missing: 0
+
+  pod_cpu_limit_mcores:
+    source: "kube-state-metrics"
+    type: "millicores"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        kube_pod_container_resource_limits{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          resource="cpu"
+        }
+      ) * 1000
+    # Sin default_if_missing: ausencia -> NO_DATA (evita "margen vertical"
+    # (pod_cpu_limit_mcores < cpu_limit_target) fantasma con un 0).
+
+  pod_memory_limit_mib:
+    source: "kube-state-metrics"
+    type: "MiB"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      max(
+        kube_pod_container_resource_limits{
+          job="p0-remote-kube-state-metrics",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          resource="memory"
+        }
+      ) / 1024 / 1024
+    # Sin default_if_missing: ausencia -> NO_DATA (evita "margen vertical"
+    # (pod_memory_limit_mib < memory_limit_target) fantasma con un 0).
+
+  pod_cpu_mcores:
+    source: "kubelet/cAdvisor"
+    type: "millicores"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        rate(container_cpu_usage_seconds_total{
+          job="p0-remote-kubelet-cadvisor",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          container!="",
+          container!="POD"
+        }[1m])
+      ) * 1000
+    default_if_missing: 0
+
+  pod_memory_mib:
+    source: "kubelet/cAdvisor"
+    type: "MiB"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        container_memory_working_set_bytes{
+          job="p0-remote-kubelet-cadvisor",
+          namespace="{{ workload.namespace }}",
+          pod=~"{{ workload.deployment }}.*",
+          container!="",
+          container!="POD"
+        }
+      ) / 1024 / 1024
+    default_if_missing: 0
+
+  power_watts:
+    source: "kepler"
+    type: "watts"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        rate(kepler_container_package_joules_total{
+          job="p0-kepler",
+          container_namespace="{{ workload.namespace }}",
+          container_name="{{ workload.container_name }}"
+        }[1m])
+      )
+    default_if_missing: 0
+
+  energy_joules_window:
+    source: "kepler"
+    type: "joules"
+    collection: "promql_scalar"
+    required: false
+    promql: |
+      sum(
+        increase(kepler_container_package_joules_total{
+          job="p0-kepler",
+          container_namespace="{{ workload.namespace }}",
+          container_name="{{ workload.container_name }}"
+        }[5m])
+      )
+    default_if_missing: 0
+
+derived_metric_templates:
+
+  request_loss_rate:
+    source: "controller"
+    type: "percent"
+    collection: "derived"
+    description: "error_rate + timeout_rate for each workload."
+
+  request_loss_per_min:
+    source: "controller"
+    type: "requests_per_minute"
+    collection: "derived"
+    description: "failures_per_min + timeouts_per_min for each workload."

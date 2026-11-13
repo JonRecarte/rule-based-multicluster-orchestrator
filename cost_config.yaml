@@ -1,0 +1,22 @@
+# Optional cost model consumed by rule H02.
+#
+# The controller estimates whether the price difference over the remaining
+# tariff interval exceeds the one-off movement cost. Values are illustrative
+# units and should be replaced with a documented model for each deployment.
+
+enabled: false
+
+price_day: 1.00
+price_night: 0.40
+
+day_start_local: 8
+day_end_local: 20
+
+move_cost: 0.20
+
+# Local time is represented as UTC plus this fixed offset in the reference
+# implementation. Account for daylight-saving time in production deployments.
+utc_offset:
+  edge: 2
+  fog: 2
+  cloud: -7
