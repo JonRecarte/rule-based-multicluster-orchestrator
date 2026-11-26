@@ -55,6 +55,8 @@ Keep workload identifiers stable because they are written into the action histor
 
 `stability` controls recent-action windows, movement cooldown, rollback observation, restart observation, and pacing between remediation actions. These are policy parameters. Changing them changes controller behaviour and should create a new evaluated version rather than reinterpret earlier traces.
 
+`execution.reachability_timeout_seconds` controls the synchronous Kubernetes API liveness probe performed immediately before an otherwise eligible action. The reference value is 3 seconds; if the field is absent or invalid, the executor defaults to 3 seconds.
+
 A01–A04 activation/release thresholds live with each rule in `rules.yaml`, not in `config.yaml`.
 
 ## Optional cost model

@@ -2,7 +2,7 @@
 
 A traceable closed-loop orchestrator for Kubernetes and Karmada deployments spanning edge, fog, and cloud clusters. It collects Prometheus observations, derives cluster and workload state, evaluates declarative rules, applies stateful guardrails and cooldowns, and executes remediation through Kubernetes and Karmada.
 
-The repository contains the autonomous controller used in the P0 research prototype. Its contribution is architectural: explicit separation of observation, decision, arbitration, and action; declarative policy; a graduated remediation ladder; contextual safety guards; persistent state where safety requires it; and end-to-end traceability.
+The repository contains the rule-based orchestrator that instantiates the orchestration architecture with an expert system as its decision mechanism. Its contribution is architectural: explicit separation of observation, decision, arbitration, and action; declarative policy; a graduated remediation ladder; contextual safety guards; persistent state where safety requires it; and end-to-end traceability.
 
 > **Safety default:** the included configuration starts with the control loop disabled and real actuation disabled. Enabling either is an explicit operator decision.
 
@@ -49,7 +49,7 @@ See [Architecture](docs/architecture.md), [Configuration](docs/configuration.md)
 ## Repository layout
 
 ```text
-auto_controller.py       autonomous loop, API, and trace viewer
+auto_controller.py       control loop, API, and trace viewer
 controller_core.py       metric snapshot, rule evaluation, and arbitration
 prometheus_data.py       Prometheus collection and normalization
 derived_metrics.py       derived state used by the rules
@@ -95,10 +95,10 @@ To evaluate decisions in **shadow mode**:
 
 Only after shadow-mode validation should `execution.actuation_enabled` be set to `true`.
 
-`P0_PROMETHEUS_URL` can override the configured Prometheus endpoint without modifying the YAML:
+`ORCHESTRATOR_PROMETHEUS_URL` can override the configured Prometheus endpoint without modifying the YAML:
 
 ```bash
-P0_PROMETHEUS_URL=http://prometheus.example:9090 .venv/bin/python auto_controller.py
+ORCHESTRATOR_PROMETHEUS_URL=http://prometheus.example:9090 .venv/bin/python auto_controller.py
 ```
 
 ## Docker
@@ -119,7 +119,7 @@ Mount kubeconfigs and use `config.k8s.yaml` when the container must reach extern
 |---|---|---|
 | `false` | either value | trace viewer only; no evaluation and no action |
 | `true` | `false` | shadow mode; evaluates and records, but does not run actuators |
-| `true` | `true` | autonomous closed loop with real Kubernetes/Karmada actions |
+| `true` | `true` | rule-based closed loop with real Kubernetes/Karmada actions |
 
 Run a single controller instance when actuation is enabled. The action history is part of the controller state used for cooldowns and remediation context.
 
@@ -134,6 +134,20 @@ NORMAL → PENDING_ACTIVATION → ACTIVE → RECOVERING → NORMAL
 The guard starts blocking at the first bad sample, requires sustained evidence before becoming active, and remains effective during recovery. Missing data never releases a guard. State is written atomically to `logs/state/guard_hysteresis.json`; unreadable or unwritable state causes the cycle to fail closed before action execution.
 
 A01 and A02 block all actuation in their scope. A03 and A04 allow only actions that remove load from the affected cluster: an outbound move to a healthy destination or workload isolation. See [Architecture](docs/architecture.md#guardrails) for the exact semantics.
+
+## Configuration parameters reported in the paper
+
+The timing and safety values reported in Section 6.3 of the associated article are configuration parameters rather than constants embedded in the decision engine:
+
+| Behaviour | Configuration | Reference value |
+|---|---|---:|
+| Remediation cooldown | `stability.remediation_cooldown_seconds` in `config.yaml` | 90 s |
+| Cluster reachability timeout | `execution.reachability_timeout_seconds` in `config.yaml` | 3 s |
+| Guard activation hysteresis | `hysteresis.enter.consecutive_samples` in A01–A04, `rules.yaml` | 3 samples |
+| Guard release hysteresis | `hysteresis.exit.consecutive_samples` in A01–A04, `rules.yaml` | 6 samples |
+| Maximum gap in a consecutive guard sequence | `hysteresis.max_sample_gap_seconds` in A01–A04, `rules.yaml` | 30 s |
+
+The Kubernetes example carries the same remediation and reachability values in `config.k8s.yaml`. The guard rules additionally require minimum activation and release durations of 20 s and 50 s, respectively.
 
 ## Trace data
 
@@ -151,6 +165,14 @@ These files can include infrastructure identifiers, workload names, metric evide
 ## Research scope
 
 This repository provides the controller implementation and functional architecture. It does not claim that rule-based orchestration universally improves native Kubernetes. Comparative B0/B1 evaluation, scenario-specific effects, recovery, cumulative QoS loss, energy, and statistical analysis belong to a separate evaluation artifact.
+
+## Associated publication
+
+**“A Closed-Loop Architecture for Multi-Cluster Orchestration in the Cloud–Edge Continuum”**
+
+Jon Recarte Zabalza, Ander Gracia Moisés, and José Javier Astrain Escola.
+
+Submitted to *Journal of Network and Computer Applications*.
 
 ## Citation
 

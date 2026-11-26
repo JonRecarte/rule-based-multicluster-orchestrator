@@ -26,10 +26,13 @@ def apply_env_overrides(config: dict) -> dict:
     Permite redirigir Prometheus sin tocar config.yaml.
 
     Útil para tests locales y para la web Flask en entornos de prueba:
-      P0_PROMETHEUS_URL=http://localhost:9090 python p0_controller.py
+      ORCHESTRATOR_PROMETHEUS_URL=http://localhost:9090 python auto_controller.py
     """
 
-    env_url = os.environ.get("P0_PROMETHEUS_URL")
+    # Public name first; retain the original variable as a compatibility alias for
+    # existing deployments created before the repository was published.
+    env_url = (os.environ.get("ORCHESTRATOR_PROMETHEUS_URL")
+               or os.environ.get("P0_PROMETHEUS_URL"))
 
     if env_url:
         config.setdefault("prometheus", {})["url"] = env_url

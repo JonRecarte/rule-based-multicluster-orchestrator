@@ -944,7 +944,7 @@ def get_placement_destination(decision, action, metric_values) -> str | None:
     return metric_values.get(f"{workload_id}_{target_ref}")
 
 
-def cluster_reachable(cluster: str, config: dict, timeout: int = 3) -> bool:
+def cluster_reachable(cluster: str, config: dict) -> bool:
     """Sonda SÍNCRONA de liveness de la API de un cluster miembro: True si responde, False si
     es INALCANZABLE (nodo/cluster caído o particionado). Cierra el hueco de ~1 ciclo en que los
     guardrails A (up==0) aún no han enganchado -> evita actuar (RESTART/MOVE/...) sobre un
@@ -955,8 +955,18 @@ def cluster_reachable(cluster: str, config: dict, timeout: int = 3) -> bool:
     cmd_prefix = (config.get("kubernetes", {}).get("cluster_commands", {}) or {}).get(cluster)
     if not cmd_prefix:
         return True
-    probe = f"{cmd_prefix} get --raw=/livez --request-timeout={timeout}"
-    shell = config.get("execution", {}).get("command_shell", ["bash", "-c"])
+
+    execution_config = config.get("execution", {}) or {}
+    try:
+        timeout = float(execution_config.get("reachability_timeout_seconds", 3))
+        if timeout <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        timeout = 3.0
+
+    timeout_arg = f"{timeout:g}s"
+    probe = f"{cmd_prefix} get --raw=/livez --request-timeout={timeout_arg}"
+    shell = execution_config.get("command_shell", ["bash", "-c"])
     try:
         r = subprocess.run([*shell, probe], capture_output=True, text=True, timeout=timeout + 3)
         return r.returncode == 0

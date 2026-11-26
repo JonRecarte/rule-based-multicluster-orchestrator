@@ -17,6 +17,8 @@ execution:
   actuation_enabled: false
   command_shell: ["bash", "-c"]
   command_timeout_seconds: 60
+  # Synchronous Kubernetes API liveness probe before actuation.
+  reachability_timeout_seconds: 3
   direct_probe_samples: 5
   direct_probe_timeout_seconds: 0.8
 

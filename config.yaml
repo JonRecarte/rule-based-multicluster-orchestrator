@@ -6,7 +6,7 @@ controller:
 timezone: UTC
 
 prometheus:
-  # Override without editing this file: P0_PROMETHEUS_URL=http://host:9090
+  # Override without editing this file: ORCHESTRATOR_PROMETHEUS_URL=http://host:9090
   url: http://localhost:9090
   timeout_seconds: 5
   parallel_queries: 8
@@ -17,6 +17,8 @@ execution:
   actuation_enabled: false
   command_shell: ["bash", "-c"]
   command_timeout_seconds: 60
+  # Synchronous Kubernetes API liveness probe before actuation.
+  reachability_timeout_seconds: 3
   direct_probe_samples: 5
   direct_probe_timeout_seconds: 0.8
 
